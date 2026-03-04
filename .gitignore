@@ -1,0 +1,15 @@
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# CocoaPods / binaries
+Pods/
+MobileVLCKit.xcframework/
+
+# Logs
+*.log
+
+# macOS
+.DS_Store
