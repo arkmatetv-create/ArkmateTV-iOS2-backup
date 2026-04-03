@@ -4,75 +4,65 @@
 
 import SwiftUI
 import AVKit
-import MediaPlayer
 import UIKit
 
 // MARK: - Video View Dependencies
-final class AirPlayTapProxyView: UIView {
-    private let pickerView = AVRoutePickerView()
-    private let tapProxyButton = UIButton(type: .custom)
+private final class ExternalAVPlayerLayerContainerView: UIView {
+    override class var layerClass: AnyClass {
+        AVPlayerLayer.self
+    }
+
+    var playerLayer: AVPlayerLayer {
+        guard let layer = layer as? AVPlayerLayer else {
+            fatalError("Expected AVPlayerLayer backing layer.")
+        }
+        return layer
+    }
+
+    var player: AVPlayer? {
+        get { playerLayer.player }
+        set { playerLayer.player = newValue }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isOpaque = false
-        backgroundColor = .clear
-        isUserInteractionEnabled = true
-
-        pickerView.translatesAutoresizingMaskIntoConstraints = false
-        pickerView.prioritizesVideoDevices = true
-        pickerView.activeTintColor = UIColor(red: 0.20, green: 0.50, blue: 1.00, alpha: 1.0)
-        pickerView.tintColor = .white
-        pickerView.backgroundColor = .clear
-        pickerView.isUserInteractionEnabled = true
-
-        tapProxyButton.translatesAutoresizingMaskIntoConstraints = false
-        tapProxyButton.backgroundColor = .clear
-        tapProxyButton.addTarget(self, action: #selector(openRoutePicker), for: .touchUpInside)
-
-        addSubview(pickerView)
-        addSubview(tapProxyButton)
-
-        NSLayoutConstraint.activate([
-            pickerView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            pickerView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            pickerView.topAnchor.constraint(equalTo: topAnchor),
-            pickerView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            tapProxyButton.leadingAnchor.constraint(equalTo: leadingAnchor),
-            tapProxyButton.trailingAnchor.constraint(equalTo: trailingAnchor),
-            tapProxyButton.topAnchor.constraint(equalTo: topAnchor),
-            tapProxyButton.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
+        backgroundColor = .black
+        clipsToBounds = true
+        playerLayer.videoGravity = .resizeAspect
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    @objc
-    private func openRoutePicker() {
-        guard let button = findRoutePickerButton(in: pickerView) else { return }
-        button.sendActions(for: .touchUpInside)
-    }
-
-    private func findRoutePickerButton(in view: UIView) -> UIButton? {
-        if let button = view as? UIButton {
-            return button
-        }
-        for subview in view.subviews {
-            if let button = findRoutePickerButton(in: subview) {
-                return button
-            }
-        }
-        return nil
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
     }
 }
 
-struct AirPlayButton: UIViewRepresentable {
-    func makeUIView(context: Context) -> AirPlayTapProxyView {
-        AirPlayTapProxyView(frame: .zero)
+private struct ExternalAirPlayVideoSurface: UIViewRepresentable {
+    let player: AVPlayer
+    let gravity: AVLayerVideoGravity
+
+    func makeUIView(context: Context) -> ExternalAVPlayerLayerContainerView {
+        let view = ExternalAVPlayerLayerContainerView()
+        view.player = player
+        view.playerLayer.videoGravity = gravity
+        return view
     }
 
-    func updateUIView(_ uiView: AirPlayTapProxyView, context: Context) {}
+    func updateUIView(_ uiView: ExternalAVPlayerLayerContainerView, context: Context) {
+        if uiView.player !== player {
+            uiView.player = player
+        }
+        uiView.playerLayer.videoGravity = gravity
+        uiView.playerLayer.frame = uiView.bounds
+    }
+
+    static func dismantleUIView(_ uiView: ExternalAVPlayerLayerContainerView, coordinator: ()) {
+        uiView.player = nil
+    }
 }
 
 struct iOSVideoView: View {
@@ -89,6 +79,7 @@ struct iOSVideoView: View {
     @State private var streamId: Int?
     @State private var credentials: XtreamCredentials?
     @State private var playlist: [XtreamStream]
+    @State private var displayedCategoryStreams: [XtreamStream]
     
     enum StreamType { case live, movie, series }
     @State private var streamType: StreamType
@@ -99,6 +90,7 @@ struct iOSVideoView: View {
     
     // View State
     @StateObject private var viewModel = iOSPlayerViewModel()
+    @ObservedObject private var playerService = iOSPlayerService.shared
     @State private var showControls = true
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var showAudioSubtitlePanel = false
@@ -108,6 +100,8 @@ struct iOSVideoView: View {
     @State private var isLocked = false // New Lock State
     @State private var currentStreamIndex: Int = 0
     @State private var selectedCategoryId: String? = nil
+    @State private var isChannelListUserScrolling = false
+    @State private var channelListScrollResetWorkItem: DispatchWorkItem?
     @State private var playbackSpeed: Float = 1.0
     @State private var aspectMode: AspectMode
     @State private var didStartInitialPlayback = false
@@ -163,6 +157,7 @@ struct iOSVideoView: View {
         _streamId = State(initialValue: streamId)
         _credentials = State(initialValue: credentials)
         _playlist = State(initialValue: playlist)
+        _displayedCategoryStreams = State(initialValue: playlist)
         _streamType = State(initialValue: streamType)
         _plot = State(initialValue: plot)
         _categories = State(initialValue: categories)
@@ -177,7 +172,7 @@ struct iOSVideoView: View {
     var isLive: Bool { streamType == .live }
 
     private var displayedPlaylist: [XtreamStream] {
-        streamsForCategory(selectedCategoryId)
+        displayedCategoryStreams
     }
 
     private var favoriteContentType: FavoriteContentType {
@@ -234,6 +229,74 @@ struct iOSVideoView: View {
                 return normalizedCategoryIDs(from: streamCategory).contains(normalized)
             }
         }
+    }
+
+    private func resolvedCategoryId(for stream: XtreamStream) -> String? {
+        guard let rawCategoryId = stream.categoryId else { return nil }
+        let streamCategoryIDs = normalizedCategoryIDs(from: rawCategoryId)
+        if let matchedCategory = categories.first(where: { streamCategoryIDs.contains($0.id) }) {
+            return matchedCategory.id
+        }
+        return streamCategoryIDs.first
+    }
+
+    private var effectiveCategoryId: String? {
+        if let selectedCategoryId {
+            return selectedCategoryId
+        }
+        if let currentStreamId = streamId,
+           let currentStream = allStreams.first(where: { streamIdentifierForCurrentType($0) == currentStreamId }) {
+            return resolvedCategoryId(for: currentStream)
+        }
+        if let firstPlaylistStream = playlist.first {
+            return resolvedCategoryId(for: firstPlaylistStream)
+        }
+        return nil
+    }
+
+    private func syncDisplayedPlaylist(for categoryId: String?, autoplayIfNeeded: Bool) {
+        let nextPlaylist = streamsForCategory(categoryId)
+        guard !nextPlaylist.isEmpty else { return }
+
+        displayedCategoryStreams = nextPlaylist
+
+        if let currentStreamId = streamId,
+           let matchingIndex = nextPlaylist.firstIndex(where: { streamIdentifierForCurrentType($0) == currentStreamId }) {
+            currentStreamIndex = matchingIndex
+            return
+        }
+
+        currentStreamIndex = 0
+
+        guard autoplayIfNeeded else { return }
+        playStream(nextPlaylist[0], at: 0, showList: true)
+    }
+
+    private func channelRowAnchor(for stream: XtreamStream, index: Int) -> String {
+        if let streamIdentifier = streamIdentifierForCurrentType(stream) {
+            return "channel-\(streamIdentifier)"
+        }
+        return "channel-fallback-\(index)"
+    }
+
+    private func scrollToCurrentChannel(using proxy: ScrollViewProxy, anchor: UnitPoint) {
+        guard let currentStreamId = streamId,
+              let currentIndex = displayedPlaylist.firstIndex(where: { streamIdentifierForCurrentType($0) == currentStreamId }) else {
+            return
+        }
+
+        proxy.scrollTo(channelRowAnchor(for: displayedPlaylist[currentIndex], index: currentIndex), anchor: anchor)
+    }
+
+    private func markChannelListUserScrolling() {
+        isChannelListUserScrolling = true
+        channelListScrollResetWorkItem?.cancel()
+
+        let workItem = DispatchWorkItem {
+            isChannelListUserScrolling = false
+        }
+        channelListScrollResetWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
     }
 
     private func normalizeCategoryId(_ id: String) -> String {
@@ -296,10 +359,7 @@ struct iOSVideoView: View {
                         isPlaying: $viewModel.isPlaying,
                         isLocked: $isLocked,
                         showControls: $showControls,
-                        volume: Binding(
-                            get: { viewModel.volume },
-                            set: { viewModel.setVolume($0) }
-                        ), // Float Binding that updates service
+                        volume: playerVolumeBinding,
                         brightness: $screenBrightness, // CGFloat
                         currentTime: $viewModel.currentTime, // Double
                         duration: $viewModel.duration, // Double
@@ -319,9 +379,9 @@ struct iOSVideoView: View {
                         onToggleLock: { isLocked.toggle() },
                         onDismiss: { handleBackFromFullscreen() },
                         onShowChannelList: { openChannelListMiniMode() },
+                        onShowCastDevices: { openCastPanel() },
                         onShowAudioSubtitles: { openAudioSubtitlePanel() },
                         onShowEPG: { withAnimation { showEPGPanel.toggle() } },
-                        onShowCastDevices: { openCastPanel() },
                         onShowSettings: { openAudioSubtitlePanel() },
                         onCycleAspectRatio: { cycleAspectRatio() },
                         onCyclePlaybackSpeed: { cyclePlaybackSpeed() },
@@ -345,7 +405,7 @@ struct iOSVideoView: View {
                 if showCastPanel {
                     castPanel.transition(.scale.combined(with: .opacity)).zIndex(95)
                 }
-                
+
                 // 7. EPG Panel
                 if showEPGPanel {
                     epgPanel.transition(.move(edge: .trailing)).zIndex(90)
@@ -359,6 +419,9 @@ struct iOSVideoView: View {
             .background(Color.black)
             .ignoresSafeArea()
             .onAppear {
+                screenBrightness = UIScreen.main.brightness
+                playerVolume = viewModel.volume
+
                 if isLive {
                     showControls = false
                 } else {
@@ -386,7 +449,6 @@ struct iOSVideoView: View {
                 }
                 iOSPlayerService.shared.setPlaybackSpeed(playbackSpeed)
                 iOSPlayerService.shared.setVideoGravity(aspectMode.gravity)
-                
                 if let id = streamId {
                     switch streamType {
                     case .live: HistoryManager.shared.addLive(id)
@@ -415,6 +477,9 @@ struct iOSVideoView: View {
                         currentStreamIndex = idx
                     }
                 }
+                if isLive {
+                    syncDisplayedPlaylist(for: effectiveCategoryId, autoplayIfNeeded: false)
+                }
                 scheduleHideControls()
                 
                 // START WATCH PROGRESS TIMER
@@ -439,7 +504,23 @@ struct iOSVideoView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {
                     viewModel.pause()
+                } else if phase == .active {
+                    screenBrightness = UIScreen.main.brightness
                 }
+            }
+            .onChange(of: screenBrightness) { _, newValue in
+                UIScreen.main.brightness = max(0, min(1, newValue))
+            }
+            .onChange(of: viewModel.volume) { _, newValue in
+                if abs(playerVolume - newValue) > 0.01 {
+                    playerVolume = newValue
+                }
+            }
+            .onChange(of: selectedCategoryId) { _, newValue in
+                guard isLive else { return }
+                // Category changes should only refresh the visible list.
+                // Keep the currently playing channel active until the user explicitly selects another one.
+                syncDisplayedPlaylist(for: newValue, autoplayIfNeeded: false)
             }
         }
     }
@@ -472,28 +553,38 @@ struct iOSVideoView: View {
         viewModel.refreshTracks()
         withAnimation { showAudioSubtitlePanel = true }
     }
-    
+
     private func openCastPanel() {
-        withAnimation { showCastPanel = true }
         viewModel.startCastDiscovery()
+        withAnimation { showCastPanel = true }
     }
-    
+
     private func closeCastPanel() {
         withAnimation { showCastPanel = false }
-        viewModel.stopCastDiscovery()
     }
     
     @ViewBuilder
     private var videoLayer: some View {
-        VLCVideoContainer(
-            mediaPlayer: iOSPlayerService.shared.mediaPlayerInstance,
-            shouldAttach: true,
-            surface: .main
-        )
-            .id("main-vlc-stable")
+        if playerService.currentBackend == .avPlayer, let avPlayer = playerService.avPlayer {
+            ExternalAirPlayVideoSurface(
+                player: avPlayer,
+                gravity: aspectMode.gravity
+            )
+            .id("main-avplayer-airplay")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
             .disabled(true)
+        } else {
+            VLCVideoContainer(
+                mediaPlayer: iOSPlayerService.shared.mediaPlayerInstance,
+                shouldAttach: true,
+                surface: .main
+            )
+                .id("main-vlc-stable")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+                .disabled(true)
+        }
     }
     
     // MARK: - Seek Animation
@@ -580,6 +671,22 @@ struct iOSVideoView: View {
     
     // RENAMED from brightness to screenBrightness to avoid conflict
     @State private var screenBrightness: CGFloat = UIScreen.main.brightness
+    @State private var playerVolume: Float = 100
+
+    private var playerVolumeBinding: Binding<Float> {
+        Binding(
+            get: { playerVolume },
+            set: { newValue in
+                let clampedVolume = max(0, min(100, newValue))
+                if abs(playerVolume - clampedVolume) > 0.01 {
+                    playerVolume = clampedVolume
+                }
+                if abs(viewModel.volume - clampedVolume) > 0.01 || viewModel.isMuted != (clampedVolume == 0) {
+                    viewModel.setVolume(clampedVolume)
+                }
+            }
+        )
+    }
     
     // Removed legacy sub-components (verticalBrightnessSlider, topBar, centerControls, bottomBar, verticalVolumeSlider)
 
@@ -654,10 +761,13 @@ struct iOSVideoView: View {
     private func trackItem(name: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) { HStack { Text(name).foregroundColor(selected ? .white : .gray).lineLimit(1); Spacer(); if selected { Image(systemName: "checkmark").foregroundColor(logoBlue) } }.padding(8).background(selected ? Color.white.opacity(0.1) : Color.clear).cornerRadius(6) }
     }
-    
+
     private var castPanel: some View {
         ZStack {
-            Color.black.opacity(0.5).ignoresSafeArea().onTapGesture { closeCastPanel() }
+            Color.black.opacity(0.5)
+                .ignoresSafeArea()
+                .onTapGesture { closeCastPanel() }
+
             VStack(spacing: 20) {
                 HStack(spacing: 10) {
                     Image(systemName: "tv.badge.wifi")
@@ -666,7 +776,7 @@ struct iOSVideoView: View {
                         .font(.headline)
                         .foregroundColor(.white)
                 }
-                
+
                 if let activeName = viewModel.activeCastDeviceName, !activeName.isEmpty {
                     HStack(spacing: 12) {
                         Image(systemName: "checkmark.circle.fill")
@@ -696,11 +806,13 @@ struct iOSVideoView: View {
                             .stroke(Color.green.opacity(0.3), lineWidth: 1)
                     )
                 }
-                
+
                 if viewModel.castDevices.isEmpty {
                     VStack(spacing: 12) {
                         if viewModel.isSearchingCastDevices {
-                            ProgressView().tint(.white).scaleEffect(1.2)
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.2)
                             Text(loc.t("searching_devices"))
                                 .foregroundColor(.gray)
                         } else {
@@ -747,8 +859,7 @@ struct iOSVideoView: View {
                     }
                     .frame(maxHeight: 250)
                 }
-                
-                // Yeniden tara butonu
+
                 Button(action: {
                     viewModel.startCastDiscovery()
                 }) {
@@ -759,7 +870,7 @@ struct iOSVideoView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundColor(logoBlue)
                 }
-                
+
                 Button(loc.t("close")) {
                     closeCastPanel()
                 }
@@ -774,7 +885,7 @@ struct iOSVideoView: View {
             .shadow(color: .black.opacity(0.3), radius: 15, x: 0, y: 10)
         }
     }
-    
+
     private func castIcon(for type: String) -> String {
         let lowered = type.lowercased()
         if lowered.contains("cast") {
@@ -930,24 +1041,42 @@ struct iOSVideoView: View {
             
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(displayedPlaylist.enumerated()), id: \.element.id) { index, item in
+                    VStack(spacing: 0) {
+                        ForEach(Array(displayedPlaylist.enumerated()), id: \.offset) { index, item in
                             channelRow(index: index, item: item)
-                                .id(index)
+                                .id(channelRowAnchor(for: item, index: index))
                             
                             Divider()
                                 .background(Color.white.opacity(0.08))
                         }
                     }
+                    .id(effectiveCategoryId ?? "default-category")
                 }
                 .onAppear {
-                    if let currentIdx = displayedPlaylist.firstIndex(where: { $0.streamId == streamId }) {
-                        proxy.scrollTo(currentIdx, anchor: .center)
+                    scrollToCurrentChannel(using: proxy, anchor: .center)
+                }
+                .onChange(of: selectedCategoryId) { _, _ in
+                    if let currentStreamId = streamId,
+                       let currentIdx = displayedPlaylist.firstIndex(where: { streamIdentifierForCurrentType($0) == currentStreamId }) {
+                        proxy.scrollTo(channelRowAnchor(for: displayedPlaylist[currentIdx], index: currentIdx), anchor: .center)
+                    } else if !displayedPlaylist.isEmpty {
+                        proxy.scrollTo(channelRowAnchor(for: displayedPlaylist[0], index: 0), anchor: .top)
                     }
                 }
+                .onChange(of: streamId) { _, newValue in
+                    guard !isChannelListUserScrolling,
+                          let newValue,
+                          let currentIdx = displayedPlaylist.firstIndex(where: { streamIdentifierForCurrentType($0) == newValue }) else { return }
+                    proxy.scrollTo(channelRowAnchor(for: displayedPlaylist[currentIdx], index: currentIdx), anchor: .center)
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { _ in markChannelListUserScrolling() }
+                        .onEnded { _ in markChannelListUserScrolling() }
+                )
             }
             
-            Text("v1.1")
+            Text("v1.2")
                 .font(.caption)
                 .foregroundColor(.gray.opacity(0.7))
                 .padding(.horizontal, 16)
@@ -1171,12 +1300,8 @@ struct iOSVideoView: View {
     }
 
     private var activeCategoryName: String {
-        if let selectedCategoryId,
-           let selected = categories.first(where: { $0.id == selectedCategoryId }) {
-            return selected.name
-        }
-        if let currentCategoryId = displayedPlaylist.first?.categoryId,
-           let selected = categories.first(where: { $0.id == currentCategoryId }) {
+        if let effectiveCategoryId,
+           let selected = categories.first(where: { $0.id == effectiveCategoryId }) {
             return selected.name
         }
         return loc.t("all")
@@ -1186,7 +1311,7 @@ struct iOSVideoView: View {
         guard !categories.isEmpty else { return }
         
         let allCategoryIds = categories.map { $0.id }
-        let currentId = selectedCategoryId ?? displayedPlaylist.first?.categoryId ?? allCategoryIds.first
+        let currentId = effectiveCategoryId ?? allCategoryIds.first
         let currentIndex = allCategoryIds.firstIndex(of: currentId ?? "") ?? 0
 
         // Skip empty categories while cycling to avoid blank channel list.
@@ -1195,14 +1320,12 @@ struct iOSVideoView: View {
             let candidateId = allCategoryIds[candidateIndex]
             if !streamsForCategory(candidateId).isEmpty {
                 selectedCategoryId = candidateId
-                currentStreamIndex = 0
                 return
             }
         }
 
         let nextIndex = (currentIndex + offset + allCategoryIds.count) % allCategoryIds.count
         selectedCategoryId = allCategoryIds[nextIndex]
-        currentStreamIndex = 0
     }
 
     private func programTitle(for stream: XtreamStream) -> String {
@@ -1214,7 +1337,35 @@ struct iOSVideoView: View {
     }
     
     private func categoryButton(name: String, id: String?, icon: String?, selected: Bool) -> some View {
-        Button(action: { selectedCategoryId = id }) { HStack { if let icon = icon { Image(systemName: icon).foregroundColor(selected ? (id == "__favorites__" ? .yellow : logoBlue) : .gray).frame(width: 24) }; Text(name).font(.subheadline).foregroundColor(selected ? .white : .gray).lineLimit(1); Spacer(); if selected { Image(systemName: "checkmark").font(.caption).foregroundColor(logoBlue) } }.padding(.horizontal, 10).padding(.vertical, 8).background(selected ? Color.white.opacity(0.1) : Color.clear).cornerRadius(6) }
+        Button(action: { selectedCategoryId = id }) {
+            HStack {
+                if let icon = icon {
+                    Image(systemName: icon)
+                        .foregroundColor(selected ? (id == "__favorites__" ? .yellow : logoBlue) : .gray)
+                        .frame(width: 24)
+                }
+
+                Text(name)
+                    .font(.subheadline)
+                    .foregroundColor(selected ? .white : .gray)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.caption)
+                        .foregroundColor(logoBlue)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(selected ? Color.white.opacity(0.1) : Color.clear)
+            .cornerRadius(6)
+        }
+        .contentShape(Rectangle())
+        .buttonStyle(.plain)
     }
     
     // Removed helper functions no longer needed: progressBar
@@ -1239,27 +1390,47 @@ struct iOSVideoView: View {
     }
 
     private func closeChannelListToFullscreen() {
+        let needsSurfaceRestore = playerService.activeVideoSurface != .main
+        guard showChannelList || needsSurfaceRestore else {
+            showControls = true
+            scheduleHideControls()
+            return
+        }
+
         withAnimation(.easeInOut(duration: 0.2)) {
             showChannelList = false
             showControls = true
         }
+        guard needsSurfaceRestore else {
+            scheduleHideControls()
+            return
+        }
+
         // Switch surface only after drawer animation settles.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
-            iOSPlayerService.shared.setActiveVideoSurface(.main)
-            iOSPlayerService.shared.recoverPlaybackAfterSurfaceSwitch()
+            playerService.setActiveVideoSurface(.main)
+            playerService.recoverPlaybackAfterSurfaceSwitch()
         }
         scheduleHideControls()
     }
 
     private func openChannelListMiniMode() {
+        let needsSurfaceSwitch = playerService.activeVideoSurface != .preview
+        if showChannelList && !needsSurfaceSwitch {
+            showControls = false
+            return
+        }
+
         withAnimation(.easeInOut(duration: 0.2)) {
             showChannelList = true
             showControls = false
         }
+        guard needsSurfaceSwitch else { return }
+
         // Switch to preview surface after layout is stable.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            iOSPlayerService.shared.setActiveVideoSurface(.preview)
-            iOSPlayerService.shared.refreshVideoOutputAfterSurfaceSwitch()
+            playerService.setActiveVideoSurface(.preview)
+            playerService.refreshVideoOutputAfterSurfaceSwitch()
         }
     }
     
@@ -1269,13 +1440,16 @@ struct iOSVideoView: View {
     private func playPreviousChannel() { navigateChannel(offset: -1) }
     private func navigateChannel(offset: Int, showList: Bool = false) {
         let playlist = displayedPlaylist; guard !playlist.isEmpty else { return }
-        var index = currentStreamIndex; if let currentId = streamId, let found = playlist.firstIndex(where: { $0.streamId == currentId }) { index = found }
+        var index = currentStreamIndex; if let currentId = streamId, let found = playlist.firstIndex(where: { streamIdentifierForCurrentType($0) == currentId }) { index = found }
         let nextIndex = (index + offset + playlist.count) % playlist.count
         playChannel(at: nextIndex, showList: showList)
     }
     private func playChannel(at index: Int, showList: Bool = true) {
         let playlist = displayedPlaylist; guard index >= 0 && index < playlist.count else { return }
-        let stream = playlist[index]
+        playStream(playlist[index], at: index, showList: showList)
+    }
+
+    private func playStream(_ stream: XtreamStream, at index: Int, showList: Bool = true) {
         currentStreamIndex = index
         streamId = stream.streamId
         currentTitle = stream.name // Update title state
@@ -1287,8 +1461,12 @@ struct iOSVideoView: View {
             if let id = stream.streamId { HistoryManager.shared.addLive(id) }
             
             if showList {
-                // Keep guide mode with active mini playback.
-                openChannelListMiniMode()
+                if showChannelList {
+                    showControls = false
+                } else {
+                    // Keep guide mode with active mini playback.
+                    openChannelListMiniMode()
+                }
             } else {
                 // Stay in fullscreen with controls briefly visible
                 showControls = true

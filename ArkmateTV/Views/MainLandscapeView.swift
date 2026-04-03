@@ -16,7 +16,7 @@ struct MainLandscapeView: View {
     
     // Content State
     @State private var selectedTab: MenuSection = .live
-    @State private var selectedCategory: XtreamCategory?
+    @State private var sectionSelections: [MenuSection: XtreamCategory] = [:]
     
     // Data
     @State private var liveCategories: [XtreamCategory] = []
@@ -62,26 +62,32 @@ struct MainLandscapeView: View {
                         case .live:
                             LiveStreamListView(
                                 credentials: credentials,
-                                category: selectedCategory,
+                                category: currentSelectedCategory,
                                 allCategories: liveCategories,
                                 onGoHome: {
                                     selectedTab = .live
-                                    if let firstLiveCategory = liveCategories.first {
-                                        selectedCategory = firstLiveCategory
+                                    expandedSection = .live
+                                    if let homeCategory = defaultCategory(for: .live) {
+                                        sectionSelections[.live] = homeCategory
                                     }
                                 },
                                 onSwitchPlaylist: onSwitchPlaylist
                             )
                         case .movies:
-                            VodStreamGridView(credentials: credentials, category: selectedCategory, type: .movie)
+                            VodStreamGridView(credentials: credentials, category: currentSelectedCategory, type: .movie)
                         case .series:
-                            VodStreamGridView(credentials: credentials, category: selectedCategory, type: .series)
+                            VodStreamGridView(credentials: credentials, category: currentSelectedCategory, type: .series)
                         case .settings:
-                            SettingsView(onLogout: onLogout)
+                            SettingsView(
+                                onSwitchPlaylist: {
+                                    showPlaylistMenu = true
+                                },
+                                onLogout: onLogout
+                            )
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .id(selectedCategory?.id ?? selectedTab.rawValue)
+                    .id(contentIdentity)
                 }
             }
             .ignoresSafeArea()
@@ -140,14 +146,14 @@ struct MainLandscapeView: View {
             .background(Color.black)
             
             ScrollView(showsIndicators: false) {
-                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                VStack(spacing: 0) {
                     // LIVE Section
                     AccordionSection(
                         title: loc.t("live"),
                         icon: "tv",
                         isExpanded: expandedSection == .live,
                         categories: liveCategories,
-                        selectedCategory: selectedCategory,
+                        selectedCategory: selectedCategory(for: .live),
                         leadingSafeArea: leadingSafeArea
                     ) {
                         toggleSection(.live)
@@ -165,7 +171,7 @@ struct MainLandscapeView: View {
                         icon: "film",
                         isExpanded: expandedSection == .movies,
                         categories: movieCategories,
-                        selectedCategory: selectedCategory,
+                        selectedCategory: selectedCategory(for: .movies),
                         leadingSafeArea: leadingSafeArea
                     ) {
                         toggleSection(.movies)
@@ -183,7 +189,7 @@ struct MainLandscapeView: View {
                         icon: "play.rectangle.on.rectangle",
                         isExpanded: expandedSection == .series,
                         categories: seriesCategories,
-                        selectedCategory: selectedCategory,
+                        selectedCategory: selectedCategory(for: .series),
                         leadingSafeArea: leadingSafeArea
                     ) {
                         toggleSection(.series)
@@ -200,7 +206,6 @@ struct MainLandscapeView: View {
                     // Settings
                     Button(action: {
                         selectedTab = .settings
-                        selectedCategory = nil
                         expandedSection = nil
                     }) {
                         HStack {
@@ -208,84 +213,63 @@ struct MainLandscapeView: View {
                             Text(loc.t("settings"))
                             Spacer()
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
                         .padding(.leading, max(leadingSafeArea, 8))
                         .foregroundColor(selectedTab == .settings ? .blue : .white)
                         .background(selectedTab == .settings ? Color.white.opacity(0.1) : Color.clear)
                     }
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
             }
+            .scrollBounceBehavior(.basedOnSize)
             
-            // User Info / Footer
-            VStack(alignment: .leading, spacing: 12) {
-                // Short version of playlist switcher
-                Button(action: {
-                    withAnimation { showPlaylistMenu = true }
-                }) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "person.2.circle.fill")
-                            .font(.system(size: 24))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(currentPlayerName)
-                                .font(.system(size: 11, weight: .bold))
-                            Text(loc.t("switch_playlist"))
-                                .font(.system(size: 9))
-                                .foregroundColor(.gray)
-                        }
-                    }
-                    .foregroundColor(.white)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.white.opacity(0.1))
-                    .cornerRadius(10)
-                }
-
+            HStack {
                 Text("v1.2")
                     .font(.caption2)
                     .foregroundColor(.gray)
+                Spacer()
             }
-            .padding()
+            .padding(.horizontal)
             .padding(.leading, max(leadingSafeArea, 8))
+            .padding(.bottom, 12)
         }
         .background(Color.black)
     }
-    
-    
-    private var currentPlayerName: String {
-        if let name = authVM.credentials?.playerName, !name.isEmpty {
-            return name
-        }
-        return "Playlist"
+
+    private var currentSelectedCategory: XtreamCategory? {
+        selectedCategory(for: selectedTab)
     }
-    
+
+    private var contentIdentity: String {
+        "\(selectedTab.rawValue)-\(currentSelectedCategory?.id ?? "root")"
+    }
+
     // MARK: - Actions
     
     func toggleSection(_ section: MenuSection) {
-        withAnimation {
-            if expandedSection == section {
-                expandedSection = nil // Collapse if already open
-            } else {
-                expandedSection = section
-                
-                // Auto-select "Yeni Eklenenler" for Movies and Series
-                if section == .movies, let newestCat = movieCategories.first(where: { $0.id == "__newest__" }) {
-                    selectedTab = .movies
-                    selectedCategory = newestCat
-                } else if section == .series, let newestCat = seriesCategories.first(where: { $0.id == "__newest__" }) {
-                    selectedTab = .series
-                    selectedCategory = newestCat
-                }
-            }
+        if expandedSection == section && selectedTab == section {
+            expandedSection = nil
+            return
+        }
+
+        expandedSection = section
+        selectedTab = section
+
+        if let preferred = preferredCategory(for: section) {
+            sectionSelections[section] = preferred
         }
     }
     
     func selectCategory(_ cat: XtreamCategory, section: MenuSection) {
         selectedTab = section
-        selectedCategory = cat
+        expandedSection = section
+        sectionSelections[section] = cat
     }
     
     var contentTitle: String {
-        if let cat = selectedCategory {
+        if let cat = currentSelectedCategory {
             return "\(sectionTitle(selectedTab)) > \(cat.name)"
         }
         return sectionTitle(selectedTab)
@@ -323,10 +307,66 @@ struct MainLandscapeView: View {
             liveCategories.insert(contentsOf: [favCatLive, historyCatLive], at: 0)
             movieCategories.insert(contentsOf: [favCatMovies, newCatMovies, historyCatMovies], at: 0)
             seriesCategories.insert(contentsOf: [favCatSeries, newCatSeries, historyCatSeries], at: 0)
+
+            synchronizeSelections()
             
         } catch {
-            print("Categories load error: \(error)")
+            debugLog("Categories load error: \(error)")
         }
+    }
+
+    private func synchronizeSelections() {
+        for section in [MenuSection.live, .movies, .series] {
+            if let stored = sectionSelections[section],
+               let matched = categories(for: section).first(where: { $0.id == stored.id }) {
+                sectionSelections[section] = matched
+            } else if let fallback = defaultCategory(for: section) {
+                sectionSelections[section] = fallback
+            } else {
+                sectionSelections.removeValue(forKey: section)
+            }
+        }
+    }
+
+    private func categories(for section: MenuSection) -> [XtreamCategory] {
+        switch section {
+        case .live:
+            return liveCategories
+        case .movies:
+            return movieCategories
+        case .series:
+            return seriesCategories
+        case .settings:
+            return []
+        }
+    }
+
+    private func selectedCategory(for section: MenuSection) -> XtreamCategory? {
+        guard let stored = sectionSelections[section] else { return nil }
+        return categories(for: section).first(where: { $0.id == stored.id })
+    }
+
+    private func preferredCategory(for section: MenuSection) -> XtreamCategory? {
+        selectedCategory(for: section) ?? defaultCategory(for: section)
+    }
+
+    private func defaultCategory(for section: MenuSection) -> XtreamCategory? {
+        let availableCategories = categories(for: section)
+
+        switch section {
+        case .live:
+            return availableCategories.first(where: { !isSpecialCategory($0.id) }) ?? availableCategories.first
+        case .movies, .series:
+            return availableCategories.first(where: { $0.id == "__newest__" })
+                ?? availableCategories.first(where: { !isSpecialCategory($0.id) })
+                ?? availableCategories.first
+        case .settings:
+            return nil
+        }
+    }
+
+    private func isSpecialCategory(_ id: String) -> Bool {
+        id.hasPrefix("__")
     }
 }
 
@@ -338,20 +378,26 @@ struct AccordionSection: View {
     let categories: [XtreamCategory]
     let selectedCategory: XtreamCategory?
     var leadingSafeArea: CGFloat = 0
+    var showsHeader: Bool = true
     let onToggle: () -> Void
     let onSelectCategory: (XtreamCategory) -> Void
     var countProvider: ((XtreamCategory) -> Int?)? = nil
+    @ObservedObject private var loc = LocalizationManager.shared
     
     var body: some View {
-        Section(header: sectionHeader) {
-            // Children (Categories)
+        VStack(spacing: 0) {
+            if showsHeader {
+                sectionHeader
+            }
+
             if isExpanded {
                 if categories.isEmpty {
-                    Text("Yükleniyor...")
+                    Text(loc.t("loading"))
                         .font(.subheadline)
                         .foregroundColor(.gray)
                         .padding()
                         .padding(.leading, max(leadingSafeArea, 8))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ForEach(categories) { cat in
                         Button(action: { onSelectCategory(cat) }) {
@@ -360,7 +406,7 @@ struct AccordionSection: View {
                                     .font(.system(size: 16))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.85)
-                                
+
                                 if let count = countProvider?(cat), count > 0 {
                                     Text("(\(count))")
                                         .font(.system(size: 14))
@@ -368,16 +414,20 @@ struct AccordionSection: View {
                                 }
                                 Spacer()
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 12)
                             .padding(.leading, max(leadingSafeArea, 8) + 36)
                             .padding(.trailing, 16)
                             .foregroundColor(selectedCategory?.id == cat.id ? .blue : .gray)
                             .background(selectedCategory?.id == cat.id ? Color.white.opacity(0.1) : Color.clear)
                         }
+                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
     
     private var sectionHeader: some View {
@@ -393,15 +443,15 @@ struct AccordionSection: View {
                     .rotationEffect(isExpanded ? .degrees(90) : .degrees(0))
                     .font(.system(size: 14))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 14)
             .padding(.leading, max(leadingSafeArea, 8) + 8)
             .padding(.trailing, 16)
             .foregroundColor(.white)
             .background(Color.black)
         }
+        .contentShape(Rectangle())
         .buttonStyle(.plain)
-        .zIndex(10)
-        .compositingGroup()
     }
 }
 
@@ -548,7 +598,7 @@ struct InAppLoginView: View {
                     )
                     
                     CustomTextField(
-                        placeholder: loc.t("server_url"),
+                        placeholder: loc.t("server_url_hint"),
                         icon: "server.rack",
                         text: $serverURL,
                         accentColor: accentBlue

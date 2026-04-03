@@ -227,7 +227,7 @@ final class HybridPlayerService: ObservableObject {
         guard !fallbackTriggeredForCurrentItem else { return }
         fallbackTriggeredForCurrentItem = true
 
-        print("⚠️ [Hybrid] AVPlayer failed, switching to VLC fallback: \(url.absoluteString)")
+        debugLog("⚠️ [Hybrid] AVPlayer failed, switching to VLC fallback: \(url.absoluteString)")
 
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)

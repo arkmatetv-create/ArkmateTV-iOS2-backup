@@ -38,8 +38,8 @@ extension NetworkManager {
             throw NetworkError.invalidURL(urlString)
         }
         
-        print("📡 [SERIES] Fetching: \(seriesId)")
-        print("🔗 [SERIES] URL: \(url.absoluteString)")
+        debugLog("📡 [SERIES] Fetching: \(seriesId)")
+        debugLog("🔗 [SERIES] URL: \(url.absoluteString)")
         
         let request = createIPTVRequest(url: url)
         
@@ -47,15 +47,15 @@ extension NetworkManager {
             let (data, response) = try await URLSession.shared.data(for: request)
             
             guard let httpResponse = response as? HTTPURLResponse else {
-                print("❌ [SERIES] Invalid Response Type")
+                debugLog("❌ [SERIES] Invalid Response Type")
                 throw NetworkError.serverError("Geçersiz sunucu yanıtı")
             }
             
-            print("🌐 [SERIES] Status: \(httpResponse.statusCode)")
+            debugLog("🌐 [SERIES] Status: \(httpResponse.statusCode)")
             
             // Debug: Raw JSON (ilk 3000 karakter)
             if let jsonStr = String(data: data, encoding: .utf8) {
-                print("📦 [SERIES] Response Preview: \(jsonStr.prefix(3000))")
+                debugLog("📦 [SERIES] Response Preview: \(jsonStr.prefix(3000))")
             }
             
             guard httpResponse.statusCode == 200 else {
@@ -66,10 +66,10 @@ extension NetworkManager {
             return try parseSeriesResponse(data: data)
             
         } catch let urlError as URLError {
-            print("❌ [SERIES] URLError: \(urlError.localizedDescription) Code: \(urlError.code.rawValue)")
+            debugLog("❌ [SERIES] URLError: \(urlError.localizedDescription) Code: \(urlError.code.rawValue)")
             throw NetworkError.serverError("Bağlantı Hatası: \(urlError.localizedDescription)")
         } catch {
-            print("❌ [SERIES] Error: \(error)")
+            debugLog("❌ [SERIES] Error: \(error)")
             throw error
         }
     }
@@ -79,7 +79,7 @@ extension NetworkManager {
     private func parseSeriesResponse(data: Data) throws -> (info: XtreamSeriesInfo?, episodes: [Int: [XtreamEpisode]]) {
         
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            print("❌ [PARSE] JSON Serialization failed")
+            debugLog("❌ [PARSE] JSON Serialization failed")
             throw NetworkError.decodingError
         }
         
@@ -110,22 +110,22 @@ extension NetworkManager {
                 for (seasonKey, seasonData) in episodesDict {
                     guard let seasonNum = Int(seasonKey),
                           let episodeArray = seasonData as? [[String: Any]] else {
-                        print("⚠️ [PARSE] Skipping invalid season: \(seasonKey)")
+                        debugLog("⚠️ [PARSE] Skipping invalid season: \(seasonKey)")
                         continue
                     }
                     
                     let episodes = episodeArray.compactMap { parseEpisode($0, fallbackSeason: seasonNum) }
                     episodesBySeason[seasonNum] = episodes.sorted { $0.episodeNum < $1.episodeNum }
-                    print("🟢 [PARSE] Season \(seasonNum): \(episodes.count) episodes")
+                    debugLog("🟢 [PARSE] Season \(seasonNum): \(episodes.count) episodes")
                 }
             } else if episodesData is [Any] {
                 // Edge case: Boş array [] geldi
-                print("⚠️ [PARSE] Episodes is an empty array")
+                debugLog("⚠️ [PARSE] Episodes is an empty array")
             } else {
-                print("⚠️ [PARSE] Episodes has unknown type: \(type(of: episodesData))")
+                debugLog("⚠️ [PARSE] Episodes has unknown type: \(type(of: episodesData))")
             }
         } else {
-            print("⚠️ [PARSE] No 'episodes' key in response")
+            debugLog("⚠️ [PARSE] No 'episodes' key in response")
         }
         
         return (info, episodesBySeason)
@@ -189,7 +189,7 @@ extension NetworkManager {
             ?? stringValue(infoDict?["info"])
         
         // Debug Episode parsing for plot
-        // print("🛠️ Parse Ep: \(title) - Info: \(dict["info"] ?? "nil"), Plot: \(dict["plot"] ?? "nil"), Desc: \(dict["description"] ?? "nil") -> Result: \(plot?.prefix(20) ?? "nil")")
+        // debugLog("🛠️ Parse Ep: \(title) - Info: \(dict["info"] ?? "nil"), Plot: \(dict["plot"] ?? "nil"), Desc: \(dict["description"] ?? "nil") -> Result: \(plot?.prefix(20) ?? "nil")")
         
         // Decode base64 description if needed
         if let currentPlot = plot, let data = Data(base64Encoded: currentPlot), let decoded = String(data: data, encoding: .utf8) {

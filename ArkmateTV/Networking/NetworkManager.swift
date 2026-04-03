@@ -16,6 +16,8 @@ enum NetworkError: Error, LocalizedError {
 // MARK: - Network Manager
 class NetworkManager {
     static let shared = NetworkManager()
+    private static let redirectCacheStorageKey = "resolvedURLRedirectCache"
+    private static let storage = UserDefaults.standard
     
     // URLSession with optimized configuration
     private let session: URLSession = {
@@ -28,25 +30,30 @@ class NetworkManager {
     }()
     
     private init() {}
+
+    func defaultIPTVHTTPHeaders() -> [String: String] {
+        [
+            "User-Agent": "IPTV Smarters Pro/2.2.2.4",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate"
+        ]
+    }
     
     // MARK: - URL Resolution
     func resolveRedirects(url: String) async -> String {
-        var cleanUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanUrl.hasSuffix("/") { cleanUrl = String(cleanUrl.dropLast()) }
+        let cleanUrl = sanitizeURLString(url)
         
-        let lower = cleanUrl.lowercased()
-        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
-            cleanUrl = "http://" + cleanUrl
+        if let cached = cachedResolvedURL(forSanitizedURL: cleanUrl) {
+            return cached
         }
         
-        let shorteners = ["tinyurl.com", "bit.ly", "goo.gl", "t.co", "ow.ly", "is.gd"]
-        let isShortener = shorteners.contains { lower.contains($0) }
+        let isShortener = isKnownShortener(cleanUrl)
         
         if !isShortener { return cleanUrl }
         
         guard let testUrl = URL(string: cleanUrl) else { return cleanUrl }
         
-        print("🔍 Resolving redirect for: \(cleanUrl)")
+        debugLog("🔍 Resolving redirect for: \(cleanUrl)")
         
         do {
             var request = URLRequest(url: testUrl)
@@ -57,26 +64,22 @@ class NetworkManager {
             if let httpResponse = response as? HTTPURLResponse,
                let finalUrl = httpResponse.url?.absoluteString,
                finalUrl != cleanUrl {
-                print("✅ Resolved: \(cleanUrl) -> \(finalUrl)")
-                var resolved = finalUrl
-                if resolved.hasSuffix("/") { resolved = String(resolved.dropLast()) }
+                debugLog("✅ Resolved: \(cleanUrl) -> \(finalUrl)")
+                let resolved = sanitizeURLString(finalUrl)
+                storeResolvedURL(resolved, for: cleanUrl)
                 return resolved
             }
         } catch {
-            print("⚠️ Resolution skipped: \(error.localizedDescription)")
+            debugLog("⚠️ Resolution skipped: \(error.localizedDescription)")
         }
         
         return cleanUrl
     }
     
     func normalizeURL(_ urlString: String) -> String {
-        var cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanURL.hasSuffix("/") { cleanURL = String(cleanURL.dropLast()) }
-        if let range = cleanURL.range(of: "/player_api.php") {
-            cleanURL = String(cleanURL[..<range.lowerBound])
-        }
-        if !cleanURL.lowercased().hasPrefix("http://") && !cleanURL.lowercased().hasPrefix("https://") {
-            cleanURL = "http://" + cleanURL
+        let cleanURL = sanitizeURLString(urlString)
+        if let cached = cachedResolvedURL(forSanitizedURL: cleanURL) {
+            return cached
         }
         return cleanURL
     }
@@ -136,21 +139,13 @@ class NetworkManager {
         do {
             let request = buildIPTVRequest(url: url)
             let (data, _) = try await session.data(for: request)
-            
-            // Debug: Show response size and first 500 chars
-            if let jsonStr = String(data: data, encoding: .utf8) {
-                print("📡 [EPG] Stream \(streamId) Response (\(data.count) bytes): \(jsonStr.prefix(500))")
-            }
-            
+
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let listings = json["epg_listings"] as? [[String: Any]] {
-                print("📺 [EPG] Found \(listings.count) listings for stream \(streamId)")
-                let parsed = listings.compactMap { EPGProgram.from($0) }
-                print("✅ [EPG] Parsed \(parsed.count) programs for stream \(streamId)")
-                return parsed
+                return listings.compactMap { EPGProgram.from($0) }
             }
         } catch {
-            print("❌ [EPG] fetch error for stream \(streamId): \(error)")
+            debugLog("❌ [EPG] fetch error for stream \(streamId): \(error)")
         }
         return []
     }
@@ -173,7 +168,7 @@ class NetworkManager {
                 return XtreamShortEPG.from(json)
             }
         } catch {
-            print("Short EPG fetch error: \(error)")
+            debugLog("Short EPG fetch error: \(error)")
         }
         return nil
     }
@@ -197,7 +192,7 @@ class NetworkManager {
                 return XtreamMovieDetail.from(json)
             }
         } catch {
-            print("❌ Movie Detail fetch error: \(error.localizedDescription)")
+            debugLog("❌ Movie Detail fetch error: \(error.localizedDescription)")
         }
         return nil
     }
@@ -219,7 +214,7 @@ class NetworkManager {
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else { return nil }
         
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            print("📽️ [MOVIE INFO] Loaded for vodId: \(vodId)")
+            debugLog("📽️ [MOVIE INFO] Loaded for vodId: \(vodId)")
             return json
         }
         return nil
@@ -240,14 +235,14 @@ class NetworkManager {
             let request = buildIPTVRequest(url: url)
             let (data, _) = try await session.data(for: request)
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                print("📺 Series Info Response (Keys): \(json.keys)")
+                debugLog("📺 Series Info Response (Keys): \(json.keys)")
                 if let eps = json["episodes"] as? [String: Any] {
-                    print("📺 Episodes Keys: \(eps.keys)")
+                    debugLog("📺 Episodes Keys: \(eps.keys)")
                 }
                 return json
             }
         } catch {
-            print("❌ Series fetch error: \(error)")
+            debugLog("❌ Series fetch error: \(error)")
         }
         return [:]
     }
@@ -276,7 +271,7 @@ class NetworkManager {
             streamURLString = "\(cleanBase)/live/\(encodedUser)/\(encodedPass)/\(stream.id).ts"
             #endif
         }
-        print("🎬 Stream URL: \(streamURLString)")
+        debugLog("🎬 Stream URL: \(streamURLString)")
         return URL(string: streamURLString)
     }
     
@@ -285,9 +280,9 @@ class NetworkManager {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 30
-        request.setValue("IPTV Smarters Pro/2.2.2.4", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+        defaultIPTVHTTPHeaders().forEach { header, value in
+            request.setValue(value, forHTTPHeaderField: header)
+        }
         return request
     }
 
@@ -321,5 +316,38 @@ class NetworkManager {
             throw NetworkError.serverError("Hata")
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func sanitizeURLString(_ urlString: String) -> String {
+        var cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanURL.hasSuffix("/") { cleanURL = String(cleanURL.dropLast()) }
+        if let range = cleanURL.range(of: "/player_api.php") {
+            cleanURL = String(cleanURL[..<range.lowerBound])
+        }
+        if !cleanURL.lowercased().hasPrefix("http://") && !cleanURL.lowercased().hasPrefix("https://") {
+            cleanURL = "http://" + cleanURL
+        }
+        return cleanURL
+    }
+
+    private func isKnownShortener(_ urlString: String) -> Bool {
+        let shorteners = ["tinyurl.com", "bit.ly", "goo.gl", "t.co", "ow.ly", "is.gd"]
+        let lower = urlString.lowercased()
+        return shorteners.contains { lower.contains($0) }
+    }
+
+    private func cachedResolvedURL(forSanitizedURL urlString: String) -> String? {
+        let cache = Self.storage.dictionary(forKey: Self.redirectCacheStorageKey) as? [String: String] ?? [:]
+        return cache[urlString]
+    }
+
+    private func storeResolvedURL(_ resolvedURL: String, for originalURL: String) {
+        let original = sanitizeURLString(originalURL)
+        let resolved = sanitizeURLString(resolvedURL)
+        guard original != resolved else { return }
+
+        var cache = Self.storage.dictionary(forKey: Self.redirectCacheStorageKey) as? [String: String] ?? [:]
+        cache[original] = resolved
+        Self.storage.set(cache, forKey: Self.redirectCacheStorageKey)
     }
 }

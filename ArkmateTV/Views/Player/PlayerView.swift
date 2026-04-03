@@ -170,7 +170,7 @@ struct PlayerView: View {
                                     Circle()
                                         .fill(Color.red)
                                         .frame(width: 6, height: 6)
-                                    Text("CANLI")
+                                    Text(loc.t("live_badge"))
                                         .font(.system(size: 11, weight: .bold))
                                         .foregroundColor(.white)
                                 }
@@ -315,7 +315,7 @@ struct PlayerView: View {
                 Button(action: {}) {
                     HStack(spacing: 4) {
                         Image(systemName: "captions.bubble")
-                        Text("Alt/Ses")
+                        Text(loc.t("audio_subtitle"))
                             .font(.system(size: 13))
                     }
                     .padding(.horizontal, 12)
@@ -337,7 +337,7 @@ struct PlayerView: View {
     // MARK: - Helpers
     private func playStream() {
         guard let url = NetworkManager.shared.buildStreamURL(stream: stream, credentials: credentials) else {
-            viewModel.errorMessage = "URL oluşturulamadı"
+            viewModel.errorMessage = loc.t("url_build_failed")
             return
         }
         viewModel.play(url: url)

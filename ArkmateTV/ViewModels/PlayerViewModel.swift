@@ -30,10 +30,10 @@ class UnifiedPlayerViewModel: ObservableObject {
     
     init() {
         #if targetEnvironment(simulator)
-        print("🔧 Simulator Mode - AVPlayer (M2/M3 Mac Safe)")
+        debugLog("🔧 Simulator Mode - AVPlayer (M2/M3 Mac Safe)")
         engine = avWrapper
         #else
-        print("📱 Real Device - VLCKit (HW Acceleration ON)")
+        debugLog("📱 Real Device - VLCKit (HW Acceleration ON)")
         engine = vlcWrapper
         #endif
         setupCallbacks()
@@ -66,7 +66,7 @@ class UnifiedPlayerViewModel: ObservableObject {
     }
     
     func play(url: URL) { 
-        print("🎬 ViewModel: Playing URL")
+        debugLog("🎬 ViewModel: Playing URL")
         engine.play(url: url) 
     }
     
@@ -232,6 +232,10 @@ class AuthViewModel: ObservableObject {
             )
             isLoggedIn = true
         }
+
+        Task {
+            await refreshStoredPlaylistURLsIfNeeded()
+        }
     }
     
     func login(url: String, username: String, password: String, playerName: String) async {
@@ -253,16 +257,23 @@ class AuthViewModel: ObservableObject {
                 playerName: cleanPlayerName
             )
             _ = try await NetworkManager.shared.authenticate(credentials: creds)
+            let resolvedURL = NetworkManager.shared.normalizeURL(cleanURL)
+            let resolvedCredentials = XtreamCredentials(
+                url: resolvedURL,
+                username: cleanUsername,
+                password: cleanPassword,
+                playerName: cleanPlayerName
+            )
             
             await MainActor.run {
                 let profile = self.upsertPlaylist(
                     playerName: cleanPlayerName,
-                    url: cleanURL,
+                    url: resolvedURL,
                     username: cleanUsername,
                     password: cleanPassword
                 )
                 self.applyPlaylist(profile)
-                self.credentials = creds
+                self.credentials = resolvedCredentials
                 self.isLoggedIn = true
                 self.isLoading = false
             }
@@ -393,6 +404,44 @@ class AuthViewModel: ObservableObject {
         savedPlayerName = profile.playerName
         selectedPlaylistID = profile.id
         activePlaylistIDStorage = profile.id.uuidString
+    }
+
+    private func refreshStoredPlaylistURLsIfNeeded() async {
+        guard !playlists.isEmpty else { return }
+
+        var updatedPlaylists = playlists
+        var didChange = false
+
+        for index in updatedPlaylists.indices {
+            let currentURL = updatedPlaylists[index].url
+            let resolvedURL = await NetworkManager.shared.resolveRedirects(url: currentURL)
+            let normalizedResolvedURL = NetworkManager.shared.normalizeURL(resolvedURL)
+
+            if normalize(currentURL).caseInsensitiveCompare(normalizedResolvedURL) != .orderedSame {
+                updatedPlaylists[index].url = normalizedResolvedURL
+                didChange = true
+            }
+        }
+
+        guard didChange else { return }
+
+        await MainActor.run {
+            let activeID = self.selectedPlaylistID ?? UUID(uuidString: self.activePlaylistIDStorage)
+            self.playlists = updatedPlaylists.sorted { $0.lastUsedAt > $1.lastUsedAt }
+            self.persistPlaylists()
+
+            if let activeID, let active = self.playlists.first(where: { $0.id == activeID }) {
+                self.applyPlaylist(active)
+                if self.isLoggedIn {
+                    self.credentials = XtreamCredentials(
+                        url: active.url,
+                        username: active.username,
+                        password: active.password,
+                        playerName: active.playerName
+                    )
+                }
+            }
+        }
     }
     
     private func normalize(_ value: String) -> String {

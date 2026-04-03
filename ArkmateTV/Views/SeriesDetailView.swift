@@ -94,7 +94,7 @@ struct SeriesDetailView: View {
             )
         }
         .task {
-            print("🎬 [VIEW] SeriesDetailView appeared for seriesId: \(seriesId)")
+            debugLog("🎬 [VIEW] SeriesDetailView appeared for seriesId: \(seriesId)")
             await viewModel.loadData()
         }
         .onAppear {

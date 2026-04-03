@@ -9,10 +9,9 @@ import MobileVLCKit
 // MARK: - Shared VLC Option Builder
 enum VLCPlaybackOptions {
     // iOS-safe global options:
-    // Let VLC choose the best HW decoder path automatically (no explicit videotoolbox/avcodec-hw forcing).
+    // Prefer stability over aggressive decode shortcuts on physical devices.
     static let globalLibraryOptions: [String] = [
         "--no-video-title-show",
-        "--avcodec-fast", // Faster decoding on mobile
         "--network-caching=3000",
         "--verbose=0"
     ]
@@ -21,6 +20,17 @@ enum VLCPlaybackOptions {
         let caching = networkCaching ?? 3000
         return [
             ":network-caching=\(caching)",
+            ":no-video-title-show"
+        ]
+    }
+
+    static func liveMediaOptionStrings(networkCaching: Int? = nil) -> [String] {
+        let caching = networkCaching ?? 2000
+        return [
+            ":network-caching=\(caching)",
+            ":live-caching=\(caching)",
+            ":clock-jitter=0",
+            ":clock-synchro=0",
             ":no-video-title-show"
         ]
     }
@@ -87,7 +97,7 @@ class AVPlayerWrapper: NSObject, VideoPlayerEngine {
         stop()
         onStateChange?(.loading)
         
-        print("🎬 AVPlayer Loading: \(url.absoluteString)")
+        debugLog("🎬 AVPlayer Loading: \(url.absoluteString)")
         
         let playerItem = AVPlayerItem(url: url)
         player = AVPlayer(playerItem: playerItem)
@@ -96,17 +106,17 @@ class AVPlayerWrapper: NSObject, VideoPlayerEngine {
             DispatchQueue.main.async {
                 switch item.status {
                 case .readyToPlay:
-                    print("✅ AVPlayer: Ready to play")
+                    debugLog("✅ AVPlayer: Ready to play")
                     self?.duration = item.duration.seconds.isNaN ? 0 : item.duration.seconds
                     self?.player?.play()
                     self?.isPlaying = true
                     self?.onStateChange?(.playing)
                 case .failed:
                     let errorMsg = item.error?.localizedDescription ?? "Unknown error"
-                    print("❌ AVPlayer Failed: \(errorMsg)")
+                    debugLog("❌ AVPlayer Failed: \(errorMsg)")
                     self?.onStateChange?(.error(errorMsg))
                 case .unknown:
-                    print("⏳ AVPlayer: Status unknown")
+                    debugLog("⏳ AVPlayer: Status unknown")
                 @unknown default: break
                 }
             }
@@ -169,7 +179,7 @@ class VLCPlayerWrapper: NSObject, VideoPlayerEngine, VLCMediaPlayerDelegate {
         mediaPlayer = VLCMediaPlayer(options: VLCPlaybackOptions.globalLibraryOptions)
         super.init()
         mediaPlayer.delegate = self
-        print("🧩 [VLCWrapper] library options: \(VLCPlaybackOptions.globalLibraryOptions)")
+        debugLog("🧩 [VLCWrapper] library options: \(VLCPlaybackOptions.globalLibraryOptions)")
     }
     
     func play(url: URL) {
@@ -183,8 +193,8 @@ class VLCPlayerWrapper: NSObject, VideoPlayerEngine, VLCMediaPlayerDelegate {
             let media = VLCMedia(url: url)
             let optionStrings = VLCPlaybackOptions.safeMediaOptionStrings(networkCaching: 3000)
             let debugName = url.lastPathComponent
-            print("🎬 [VLCWrapper] stream=\"\(debugName)\" hwDecodeMode=auto (iOS safe profile)")
-            print("🧩 [VLCWrapper] applying media options: \(optionStrings)")
+            debugLog("🎬 [VLCWrapper] stream=\"\(debugName)\" hwDecodeMode=auto (iOS safe profile)")
+            debugLog("🧩 [VLCWrapper] applying media options: \(optionStrings)")
             optionStrings.forEach { media.addOption($0) }
 
             self.mediaPlayer.media = media

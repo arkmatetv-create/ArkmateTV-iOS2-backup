@@ -1,7 +1,47 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private func dismissLandscapeKeyboard() {
+    #if canImport(UIKit)
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    #endif
+}
+
+private func normalizedLandscapeSearchValue(_ value: String) -> String {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+
+    let replacements: [String: String] = [
+        "ı": "i", "İ": "i",
+        "ş": "s", "Ş": "s",
+        "ğ": "g", "Ğ": "g",
+        "ü": "u", "Ü": "u",
+        "ö": "o", "Ö": "o",
+        "ç": "c", "Ç": "c"
+    ]
+
+    let normalized = replacements.reduce(into: trimmed.lowercased(with: Locale(identifier: "tr_TR"))) { partial, replacement in
+        partial = partial.replacingOccurrences(of: replacement.key.lowercased(with: Locale(identifier: "tr_TR")), with: replacement.value)
+    }
+
+    return normalized.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "tr_TR"))
+}
+
+private func landscapeSearchMatches(_ source: String, query: String) -> Bool {
+    let normalizedQuery = normalizedLandscapeSearchValue(query)
+    guard !normalizedQuery.isEmpty else { return true }
+    return normalizedLandscapeSearchValue(source).contains(normalizedQuery)
+}
 
 // MARK: - Live Stream List View (Grid + Player Controls Menu)
 struct LiveStreamListView: View {
+    private enum LiveChannelLayout: String {
+        case grid
+        case list
+    }
+
     let credentials: XtreamCredentials
     let category: XtreamCategory?
     let allCategories: [XtreamCategory]
@@ -31,8 +71,10 @@ struct LiveStreamListView: View {
     @State private var showOptionsMenu = false
     @State private var statusText: String?
     @State private var sortAscending = true
+    @FocusState private var isSearchFocused: Bool
 
     @AppStorage("liveHideChannelNames") private var hideChannelNames = false
+    @AppStorage("liveChannelLayout") private var liveChannelLayoutStorage = LiveChannelLayout.grid.rawValue
 
     @ObservedObject private var loc = LocalizationManager.shared
     @ObservedObject private var epgCache = EPGCacheManager.shared
@@ -40,6 +82,12 @@ struct LiveStreamListView: View {
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 5)
     private let accentBlue = Color(red: 0.20, green: 0.50, blue: 1.00)
+    private var loadTaskKey: String {
+        "\(credentials.url)|\(credentials.username)|\(category?.id ?? "none")"
+    }
+    private var liveChannelLayout: LiveChannelLayout {
+        LiveChannelLayout(rawValue: liveChannelLayoutStorage) ?? .grid
+    }
 
     enum SpecialCategory: String {
         case favorites = "-1"
@@ -48,13 +96,38 @@ struct LiveStreamListView: View {
     }
 
     var filteredStreams: [XtreamStream] {
-        if searchText.isEmpty { return streams }
-        return streams.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return streams }
+
+        let sourceStreams = allLiveStreams.isEmpty ? streams : allLiveStreams
+        var seenIDs = Set<Int>()
+
+        return sourceStreams
+            .filter { stream in
+                streamMatchesSearch(stream, query: trimmedQuery)
+            }
+            .filter { stream in
+                let stableID = stream.streamId ?? stream.seriesId ?? Int(stream.id)
+                return seenIDs.insert(stableID).inserted
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private var activePlaylist: [XtreamStream] {
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedQuery.isEmpty ? streams : filteredStreams
+    }
+
+    private var indexedFilteredStreams: [(offset: Int, element: XtreamStream)] {
+        Array(filteredStreams.enumerated())
     }
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.92).ignoresSafeArea()
+            Color.black.opacity(0.92)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { dismissSearchFocus() }
 
             if category == nil {
                 VStack(spacing: 20) {
@@ -91,6 +164,22 @@ struct LiveStreamListView: View {
                             TextField(loc.t("search"), text: $searchText)
                                 .textFieldStyle(.plain)
                                 .foregroundColor(.white)
+                                .focused($isSearchFocused)
+                                .submitLabel(.search)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .onSubmit { dismissSearchFocus() }
+
+                            if !searchText.isEmpty {
+                                Button(action: {
+                                    searchText = ""
+                                    isSearchFocused = true
+                                }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundColor(.gray)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
@@ -100,19 +189,37 @@ struct LiveStreamListView: View {
                     }
 
                     ScrollView {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(filteredStreams) { stream in
-                                streamCard(stream)
-                                    .onAppear {
-                                        if let id = stream.streamId {
-                                            epgCache.loadEPG(for: id, credentials: credentials)
+                        if liveChannelLayout == .grid {
+                            LazyVGrid(columns: columns, spacing: 14) {
+                                ForEach(indexedFilteredStreams, id: \.offset) { item in
+                                    let stream = item.element
+                                    streamCard(stream)
+                                        .onAppear {
+                                            if let id = stream.streamId {
+                                                epgCache.loadEPG(for: id, credentials: credentials)
+                                            }
                                         }
-                                    }
+                                }
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 16)
+                        } else {
+                            LazyVStack(spacing: 10) {
+                                ForEach(indexedFilteredStreams, id: \.offset) { item in
+                                    let stream = item.element
+                                    streamListRow(stream)
+                                        .onAppear {
+                                            if let id = stream.streamId {
+                                                epgCache.loadEPG(for: id, credentials: credentials)
+                                            }
+                                        }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 16)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 16)
                     }
+                    .scrollDismissesKeyboard(.immediately)
                 }
             }
 
@@ -148,7 +255,7 @@ struct LiveStreamListView: View {
                     },
                     streamId: stream.streamId,
                     credentials: credentials,
-                    playlist: streams,
+                    playlist: activePlaylist,
                     streamType: .live,
                     categories: allCategories,
                     allStreams: allLiveStreams
@@ -156,7 +263,7 @@ struct LiveStreamListView: View {
                 .ignoresSafeArea()
             }
         }
-        .task(id: category?.id) {
+        .task(id: loadTaskKey) {
             if category != nil {
                 await loadData()
             }
@@ -172,24 +279,66 @@ struct LiveStreamListView: View {
 
             Spacer()
 
-            Button(action: { withAnimation { showSearch.toggle() } }) {
+            layoutToggle
+
+            Button(action: {
+                withAnimation { showSearch.toggle() }
+                if !showSearch {
+                    dismissSearchFocus()
+                }
+            }) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(.white)
             }
+            .buttonStyle(.plain)
 
-            Button(action: { withAnimation { showOptionsMenu = true } }) {
+            Button(action: {
+                dismissSearchFocus()
+                withAnimation { showOptionsMenu = true }
+            }) {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(.white)
             }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
     }
 
+    private var layoutToggle: some View {
+        HStack(spacing: 4) {
+            layoutToggleButton(layout: .grid, icon: "square.grid.2x2.fill", label: loc.t("grid_view"))
+            layoutToggleButton(layout: .list, icon: "list.bullet", label: loc.t("list_view"))
+        }
+        .padding(4)
+        .background(Color.white.opacity(0.08))
+        .clipShape(Capsule())
+    }
+
+    private func layoutToggleButton(layout: LiveChannelLayout, icon: String, label: String) -> some View {
+        let isSelected = liveChannelLayout == layout
+
+        return Button(action: {
+            setChannelLayout(layout)
+        }) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(isSelected ? .white : .gray)
+                .frame(width: 38, height: 30)
+                .background(isSelected ? accentBlue : Color.clear)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(label))
+    }
+
     private func streamCard(_ stream: XtreamStream) -> some View {
-        Button(action: { selectedStream = stream }) {
+        Button(action: {
+            dismissSearchFocus()
+            selectedStream = stream
+        }) {
             ZStack(alignment: .bottomLeading) {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color(white: 0.08))
@@ -251,6 +400,91 @@ struct LiveStreamListView: View {
         .buttonStyle(.plain)
     }
 
+    private func streamListRow(_ stream: XtreamStream) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Button(action: {
+                dismissSearchFocus()
+                selectedStream = stream
+            }) {
+                HStack(spacing: 14) {
+                    StreamThumbnail(url: stream.streamIcon, size: 64)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(stream.name)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+
+                        if let id = stream.streamId, let program = epgCache.getCurrentProgram(for: id) {
+                            Text(program.title)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(accentBlue)
+                                .lineLimit(1)
+                        } else {
+                            Text(loc.t("live_broadcast"))
+                                .font(.system(size: 13))
+                                .foregroundColor(.gray)
+                                .lineLimit(1)
+                        }
+
+                        if let id = stream.streamId, let nextProgram = epgCache.getNextProgram(for: id) {
+                            Text(nextProgram.title)
+                                .font(.system(size: 11))
+                                .foregroundColor(.gray.opacity(0.85))
+                                .lineLimit(1)
+                        } else {
+                            Text(category?.name ?? loc.t("channel_list"))
+                                .font(.system(size: 11))
+                                .foregroundColor(.gray.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 8) {
+                        Text(loc.t("live_badge"))
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(accentBlue)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(accentBlue.opacity(0.14))
+                            .clipShape(Capsule())
+
+                        if let id = stream.streamId, let currentProgram = epgCache.getCurrentProgram(for: id) {
+                            Text(currentProgram.timeRange)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.gray.opacity(0.85))
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.trailing, 30)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
+                .background(Color(white: 0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: { toggleFavorite(stream: stream) }) {
+                Image(systemName: isFavorite(stream) ? "heart.fill" : "heart")
+                    .font(.system(size: 14))
+                    .foregroundColor(isFavorite(stream) ? .red : .white.opacity(0.8))
+                    .padding(7)
+                    .background(Color.black.opacity(0.45))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(10)
+        }
+    }
+
     private var optionsOverlay: some View {
         ZStack {
             Color.black.opacity(0.5)
@@ -258,10 +492,17 @@ struct LiveStreamListView: View {
                 .onTapGesture { withAnimation { showOptionsMenu = false } }
 
             VStack(spacing: 12) {
-                optionButton(hideChannelNames ? loc.t("show_channel_names") : loc.t("hide_channel_names")) {
-                    hideChannelNames.toggle()
+                optionButton(liveChannelLayout == .grid ? loc.t("list_view") : loc.t("grid_view")) {
+                    setChannelLayout(liveChannelLayout == .grid ? .list : .grid)
                     withAnimation { showOptionsMenu = false }
-                    showTransientStatus(hideChannelNames ? loc.t("channel_names_hidden") : loc.t("channel_names_visible"))
+                }
+
+                if liveChannelLayout == .grid {
+                    optionButton(hideChannelNames ? loc.t("show_channel_names") : loc.t("hide_channel_names")) {
+                        hideChannelNames.toggle()
+                        withAnimation { showOptionsMenu = false }
+                        showTransientStatus(hideChannelNames ? loc.t("channel_names_hidden") : loc.t("channel_names_visible"))
+                    }
                 }
 
                 optionButton(loc.t("sorting")) {
@@ -322,11 +563,39 @@ struct LiveStreamListView: View {
         }
     }
 
+    private func dismissSearchFocus() {
+        guard isSearchFocused else { return }
+        isSearchFocused = false
+        dismissLandscapeKeyboard()
+    }
+
+    private func setChannelLayout(_ layout: LiveChannelLayout) {
+        guard liveChannelLayout != layout else { return }
+        liveChannelLayoutStorage = layout.rawValue
+        showTransientStatus(layout == .grid ? loc.t("grid_view_enabled") : loc.t("list_view_enabled"))
+    }
+
+    private func streamMatchesSearch(_ stream: XtreamStream, query: String) -> Bool {
+        if landscapeSearchMatches(stream.name, query: query) {
+            return true
+        }
+
+        let matchedCategoryNames = stream.categoryId?
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .compactMap { categoryID in
+                allCategories.first(where: { $0.id == categoryID })?.name
+            } ?? []
+
+        return matchedCategoryNames.contains(where: { landscapeSearchMatches($0, query: query) })
+    }
+
     private func loadData() async {
         isLoading = true
         streams = []
         allLiveStreams = []
         searchText = ""
+        isSearchFocused = false
 
         do {
             let allStreams = try await NetworkManager.shared.fetchLiveStreams(credentials: credentials)
@@ -351,8 +620,9 @@ struct LiveStreamListView: View {
             if category?.id != "__history__" {
                 sortStreams()
             }
+
         } catch {
-            print("Error loading live: \(error)")
+            debugLog("Error loading live: \(error)")
         }
 
         isLoading = false
@@ -414,9 +684,11 @@ struct VodStreamGridView: View {
     }
     
     @State private var streams: [XtreamStream] = []
+    @State private var allStreams: [XtreamStream] = []
     @State private var isLoading = false
     @State private var searchText = ""
     @State private var sortOption: SortOption = .alphaAsc
+    @FocusState private var isSearchFocused: Bool
     
     // Navigation States
     @State private var selectedStream: XtreamStream? // For Movies
@@ -426,13 +698,18 @@ struct VodStreamGridView: View {
     @ObservedObject private var favoritesManager = FavoritesManager.shared
     
     let columns = [GridItem(.adaptive(minimum: 120), spacing: 16)]
+    private var loadTaskKey: String {
+        let typeKey = type == .movie ? "movie" : "series"
+        return "\(typeKey)|\(credentials.url)|\(credentials.username)|\(category?.id ?? "none")"
+    }
     
     var filteredStreams: [XtreamStream] {
-        var result = streams
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = trimmedQuery.isEmpty ? streams : (allStreams.isEmpty ? streams : allStreams)
         
         // Search filter
-        if !searchText.isEmpty {
-            result = result.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+        if !trimmedQuery.isEmpty {
+            result = result.filter { landscapeSearchMatches($0.name, query: trimmedQuery) }
         }
         
         // Sorting
@@ -454,7 +731,10 @@ struct VodStreamGridView: View {
     
     var body: some View {
         ZStack {
-            Color.black.opacity(0.9).ignoresSafeArea()
+            Color.black.opacity(0.9)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { dismissSearchFocus() }
             
             if category == nil {
                 VStack(spacing: 20) {
@@ -495,6 +775,11 @@ struct VodStreamGridView: View {
                                 .foregroundColor(.white)
                                 .font(.caption)
                                 .frame(width: 120)
+                                .focused($isSearchFocused)
+                                .submitLabel(.search)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .onSubmit { dismissSearchFocus() }
                             
                             if !searchText.isEmpty {
                                 Button(action: { searchText = "" }) {
@@ -502,6 +787,7 @@ struct VodStreamGridView: View {
                                         .foregroundColor(.gray)
                                         .font(.caption)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.horizontal, 10)
@@ -527,6 +813,7 @@ struct VodStreamGridView: View {
                             ForEach(filteredStreams) { stream in
                                 ZStack(alignment: .topTrailing) {
                                     Button(action: {
+                                        dismissSearchFocus()
                                         if type == .movie {
                                             selectedStream = stream
                                         } else {
@@ -570,8 +857,11 @@ struct VodStreamGridView: View {
                         }
                         .padding()
                     }
+                    .scrollDismissesKeyboard(.immediately)
+                    .simultaneousGesture(
+                        TapGesture().onEnded { dismissSearchFocus() }
+                    )
                 }
-                .searchable(text: $searchText, prompt: loc.t("search"))
             }
         }
         // Detail Sheet (Movies) - Show details, not play directly
@@ -606,10 +896,10 @@ struct VodStreamGridView: View {
                 )
             } else {
                 Text(loc.t("invalid_series_id"))
-                    .onAppear { print("❌ Series has no valid ID: streamId=\(String(describing: series.streamId)), seriesId=\(String(describing: series.seriesId))") }
+                    .onAppear { debugLog("❌ Series has no valid ID: streamId=\(String(describing: series.streamId)), seriesId=\(String(describing: series.seriesId))") }
             }
         }
-        .task(id: category?.id) {
+        .task(id: loadTaskKey) {
             if category != nil {
                 await loadData()
             }
@@ -619,7 +909,9 @@ struct VodStreamGridView: View {
     private func loadData() async {
         isLoading = true
         streams = []
+        allStreams = []
         searchText = "" // Clear search when category changes
+        isSearchFocused = false
         
         do {
             let all: [XtreamStream]
@@ -628,6 +920,7 @@ struct VodStreamGridView: View {
             } else {
                 all = try await NetworkManager.shared.fetchSeries(credentials: credentials)
             }
+            allStreams = all
             
             // Handle special categories
             guard let catId = category?.id else {
@@ -659,9 +952,15 @@ struct VodStreamGridView: View {
             }
             
         } catch {
-            print("❌ Error loading VOD: \(error)")
+            debugLog("❌ Error loading VOD: \(error)")
         }
         isLoading = false
+    }
+
+    private func dismissSearchFocus() {
+        guard isSearchFocused else { return }
+        isSearchFocused = false
+        dismissLandscapeKeyboard()
     }
     
     // MARK: - Favorites
@@ -691,6 +990,7 @@ struct VodStreamGridView: View {
 
 // MARK: - Settings View
 struct SettingsView: View {
+    let onSwitchPlaylist: () -> Void
     let onLogout: () -> Void
     @ObservedObject private var loc = LocalizationManager.shared
     @AppStorage("bufferSize") private var bufferSize: Int = 3000
@@ -713,6 +1013,42 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Image(systemName: "person.2.circle")
+                            .foregroundColor(.blue)
+                        Text(loc.t("saved_playlists"))
+                            .font(.headline)
+                            .foregroundColor(.white)
+                    }
+
+                    Text(loc.t("switch_playlist"))
+                        .font(.caption)
+                        .foregroundColor(.gray)
+
+                    Button(action: onSwitchPlaylist) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                .foregroundColor(.white)
+                            Text(loc.t("switch_playlist"))
+                                .font(.headline)
+                                .foregroundColor(.white)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .foregroundColor(.white.opacity(0.65))
+                        }
+                        .padding()
+                        .frame(maxWidth: .infinity)
+                        .background(Color.blue.opacity(0.75))
+                        .cornerRadius(12)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding()
+                .frame(maxWidth: .infinity)
+                .background(Color.white.opacity(0.08))
+                .cornerRadius(12)
+
                 // Language Section
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {

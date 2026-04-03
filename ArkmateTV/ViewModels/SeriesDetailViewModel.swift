@@ -29,7 +29,7 @@ class SeriesDetailViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
         
-        print("🎬 [VM] Loading series: \(seriesId)")
+        debugLog("🎬 [VM] Loading series: \(seriesId)")
         
         do {
             let result = try await NetworkManager.shared.fetchSeriesDetails(
@@ -44,14 +44,14 @@ class SeriesDetailViewModel: ObservableObject {
             
             if self.seasons.isEmpty {
                 self.errorMessage = "Bu dizi için bölüm bulunamadı."
-                print("⚠️ [VM] No seasons found")
+                debugLog("⚠️ [VM] No seasons found")
             } else {
-                print("🟢 [VM] Loaded \(self.seasons.count) seasons")
+                debugLog("🟢 [VM] Loaded \(self.seasons.count) seasons")
             }
             
         } catch {
             self.errorMessage = "Yüklenemedi: \(error.localizedDescription)"
-            print("❌ [VM] Error: \(error)")
+            debugLog("❌ [VM] Error: \(error)")
         }
         
         isLoading = false

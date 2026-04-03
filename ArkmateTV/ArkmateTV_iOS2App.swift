@@ -43,7 +43,7 @@ final class OrientationManager: ObservableObject {
                 windowScene.requestGeometryUpdate(geometryPreferences) { error in
                     // Hata logunu bastırma - bazı durumlarda beklenen davranış
                     #if DEBUG
-                    // print("🔄 [Orientation] Request: \(error.localizedDescription)")
+                    // debugLog("🔄 [Orientation] Request: \(error.localizedDescription)")
                     #endif
                 }
                 
@@ -86,19 +86,19 @@ class AppDelegate: NSObject, UIApplicationDelegate {
     private func configureAudioSession() {
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            
-            if #available(iOS 13.0, *) {
+
+            if #available(iOS 11.0, *) {
                 try audioSession.setCategory(
                     .playback,
-                    mode: .default,
+                    mode: .moviePlayback,
                     policy: .longFormVideo,
-                    options: [.allowAirPlay, .allowBluetoothA2DP]
+                    options: []
                 )
             } else {
                 try audioSession.setCategory(
                     .playback,
-                    mode: .default,
-                    options: [.allowAirPlay, .allowBluetoothA2DP]
+                    mode: .moviePlayback,
+                    options: []
                 )
             }
             
@@ -106,12 +106,12 @@ class AppDelegate: NSObject, UIApplicationDelegate {
             try audioSession.setActive(true, options: [])
             
             #if DEBUG
-            print("🎵 [AudioSession] Configured for background playback & AirPlay")
+            debugLog("🎵 [AudioSession] Configured for background playback & AirPlay")
             #endif
             
         } catch {
             #if DEBUG
-            print("⚠️ [AudioSession] Configuration note: \(error.localizedDescription)")
+            debugLog("⚠️ [AudioSession] Configuration note: \(error.localizedDescription)")
             #endif
             // Hata olsa bile devam et - cihazda çalışırken genellikle sorun olmaz
         }

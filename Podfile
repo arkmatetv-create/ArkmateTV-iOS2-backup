@@ -11,6 +11,9 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     target.build_configurations.each do |config|
+      # Keep pod targets on a simulator/device deployment level supported by current Xcode.
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '14.0'
+
       # VLC often requires Bitcode to be disabled
       config.build_settings['ENABLE_BITCODE'] = 'NO'
       

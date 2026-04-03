@@ -1,5 +1,6 @@
 import SwiftUI
-
+import AVKit
+import UIKit
 // MARK: - Modular Video Player Overlay
 struct VideoPlayerOverlayView: View {
     // State Bindings (Driven by Parent)
@@ -30,9 +31,9 @@ struct VideoPlayerOverlayView: View {
     var onToggleLock: () -> Void
     var onDismiss: () -> Void
     var onShowChannelList: () -> Void
+    var onShowCastDevices: () -> Void
     var onShowAudioSubtitles: () -> Void
     var onShowEPG: () -> Void
-    var onShowCastDevices: () -> Void
     var onShowSettings: () -> Void
     var onCycleAspectRatio: () -> Void
     var onCyclePlaybackSpeed: () -> Void
@@ -56,8 +57,8 @@ struct VideoPlayerOverlayView: View {
                             onLock: onToggleLock,
                             onShowSettings: onShowSettings,
                             onShowChannelList: onShowChannelList,
-                            onShowEPG: onShowEPG,
-                            onShowCastDevices: onShowCastDevices
+                            onShowCastDevices: onShowCastDevices,
+                            onShowEPG: onShowEPG
                         )
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
@@ -131,8 +132,8 @@ struct TopControlBar: View {
     let onLock: () -> Void
     let onShowSettings: () -> Void
     let onShowChannelList: () -> Void
-    let onShowEPG: () -> Void
     let onShowCastDevices: () -> Void
+    let onShowEPG: () -> Void
 
     @ObservedObject private var loc = LocalizationManager.shared
     var body: some View {
@@ -177,18 +178,14 @@ struct TopControlBar: View {
                         .foregroundColor(.white)
                 }
 
-                // ChromeCast / DLNA Button
                 Button(action: onShowCastDevices) {
                     Image(systemName: "tv.badge.wifi")
                         .font(.system(size: 20))
                         .foregroundColor(.white)
                 }
 
-                // AirPlay route picker (UIKit hit proxy wrapped for reliable taps in SwiftUI overlay).
-                AirPlayButton()
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-                    .allowsHitTesting(true)
+                AirPlayRoutePickerButton()
+                    .frame(width: 38, height: 38)
                 
                 Button(action: onLock) {
                     Image(systemName: "lock.open")
@@ -205,6 +202,24 @@ struct TopControlBar: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
+    }
+}
+
+struct AirPlayRoutePickerButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let routePickerView = AVRoutePickerView(frame: .zero)
+        routePickerView.backgroundColor = .clear
+        routePickerView.tintColor = .white
+        routePickerView.activeTintColor = UIColor(red: 0.20, green: 0.50, blue: 1.00, alpha: 1.0)
+        if #available(iOS 13.0, *) {
+            routePickerView.prioritizesVideoDevices = true
+        }
+        return routePickerView
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = .white
+        uiView.activeTintColor = UIColor(red: 0.20, green: 0.50, blue: 1.00, alpha: 1.0)
     }
 }
 
@@ -230,7 +245,6 @@ struct CenterControlsView: View {
                     get: { Double(brightness) },
                     set: {
                         brightness = CGFloat($0)
-                        UIScreen.main.brightness = CGFloat($0)
                     }
                 ),
                 icon: "sun.max.fill",
@@ -527,15 +541,18 @@ struct VerticalSlider: View {
     var onIconTap: (() -> Void)? = nil
 
     var body: some View {
-        GeometryReader { geo in
-            VStack {
-                Image(systemName: icon)
-                    .foregroundColor(color)
-                    .padding(.bottom, 8)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onIconTap?()
-                    }
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundColor(color)
+                .padding(.bottom, 4)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onIconTap?()
+                }
+
+            GeometryReader { sliderGeo in
+                let sliderHeight = max(sliderGeo.size.height, 1)
+                let clampedValue = min(max(value, 0), 1)
 
                 ZStack(alignment: .bottom) {
                     RoundedRectangle(cornerRadius: 4)
@@ -544,19 +561,19 @@ struct VerticalSlider: View {
 
                     RoundedRectangle(cornerRadius: 4)
                         .fill(color == .white ? Color.white : color)
-                        .frame(width: 6, height: max(0, geo.size.height * 0.8 * value))
+                        .frame(width: 6, height: sliderHeight * clampedValue)
                 }
-                .frame(height: geo.size.height * 0.8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { drag in
-                            let height = geo.size.height * 0.8
-                            let y = height - drag.location.y
-                            value = min(max(y / height, 0), 1)
+                            let percent = 1 - (drag.location.y / sliderHeight)
+                            value = min(max(percent, 0), 1)
                         }
                 )
             }
+            .frame(maxWidth: .infinity)
         }
     }
 }

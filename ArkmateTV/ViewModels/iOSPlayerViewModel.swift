@@ -93,6 +93,7 @@ class iOSPlayerViewModel: ObservableObject {
     private var lastProgressTickAt: Date = .distantPast
     private var lastRequestedPlayURL: URL?
     private var lastRequestedPlayAt: Date = .distantPast
+    private var lastNonZeroVolume: Float = 100
     
     // MARK: - Computed Properties
     var isLive: Bool { duration == 0 }
@@ -239,7 +240,7 @@ class iOSPlayerViewModel: ObservableObject {
         state = .loading
         isBuffering = true
         service.load(url: url, streamName: title)
-        print("▶️ [VM] Playing: \(title.isEmpty ? url.lastPathComponent : title)")
+        debugLog("▶️ [VM] Playing: \(title.isEmpty ? url.lastPathComponent : title)")
     }
     
     func togglePlayPause() {
@@ -304,17 +305,28 @@ class iOSPlayerViewModel: ObservableObject {
     }
     
     func setVolume(_ vol: Float) {
-        volume = vol
-        let safeVol = Int(max(0, min(100, vol)))
+        let clampedVolume = max(0, min(100, vol))
+        volume = clampedVolume
+        isMuted = clampedVolume == 0
+        if clampedVolume > 0 {
+            lastNonZeroVolume = clampedVolume
+        }
+
+        let safeVol = Int(clampedVolume.rounded())
         service.setVolume(safeVol)
     }
     
     func toggleMute() {
-        isMuted.toggle()
-        if isMuted {
-            service.setVolume(0)
+        if isMuted || volume == 0 {
+            let restoredVolume = max(lastNonZeroVolume, 1)
+            volume = restoredVolume
+            isMuted = false
+            service.setVolume(Int(restoredVolume.rounded()))
         } else {
-            service.setVolume(Int(volume))
+            lastNonZeroVolume = max(volume, 1)
+            volume = 0
+            isMuted = true
+            service.setVolume(0)
         }
     }
     

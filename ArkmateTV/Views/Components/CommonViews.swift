@@ -119,6 +119,7 @@ struct ClockView: View {
 
 // MARK: - Loading View
 struct LoadingView: View {
+    @ObservedObject private var loc = LocalizationManager.shared
     var body: some View {
         ZStack {
             Color.black.opacity(0.5)
@@ -126,7 +127,7 @@ struct LoadingView: View {
                 ProgressView()
                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                     .scaleEffect(1.5)
-                Text("Yükleniyor...")
+                Text(loc.t("loading"))
                     .foregroundColor(.white)
                     .font(.subheadline)
             }

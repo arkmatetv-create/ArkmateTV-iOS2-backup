@@ -19,6 +19,34 @@ private enum IOSPlaybackMode {
     case vod
 }
 
+private struct LiveVideoWatchdogState {
+    var playbackStartedAt: Date = .distantPast
+    var lastPlaybackProgressAt: Date = .distantPast
+    var lastVideoProgressAt: Date = .distantPast
+    var lastObservedTime: Double = 0
+    var lastDisplayedPictures: Int = -1
+    var lastDecodedVideo: Int = -1
+    var recoveryAttemptCount: Int = 0
+    var lastRecoveryAt: Date = .distantPast
+
+    mutating func resetForNewPlayback(startedAt: Date = Date(), resetRecoveryCount: Bool) {
+        playbackStartedAt = startedAt
+        lastPlaybackProgressAt = startedAt
+        lastVideoProgressAt = .distantPast
+        lastObservedTime = 0
+        lastDisplayedPictures = -1
+        lastDecodedVideo = -1
+        if resetRecoveryCount {
+            recoveryAttemptCount = 0
+            lastRecoveryAt = .distantPast
+        }
+    }
+
+    mutating func clear() {
+        self = LiveVideoWatchdogState()
+    }
+}
+
 /// Compatibility facade used by existing iOS views/view-models.
 /// Legacy behavior is locked to VLC playback.
 @MainActor
@@ -61,7 +89,11 @@ final class iOSPlayerService: NSObject, ObservableObject {
 
     // MARK: - Private Properties
     private let mediaPlayer = VLCMediaPlayer(options: VLCPlaybackOptions.globalLibraryOptions)
+    private let externalAirPlayPlayer = AVPlayer()
     private let stableDrawableView = UIView(frame: .zero)
+    private var externalAirPlayItemStatusObserver: NSKeyValueObservation?
+    private var externalAirPlayTimeControlObserver: NSKeyValueObservation?
+    private var externalAirPlayEndObserver: NSObjectProtocol?
     private var preferredVideoGravity: AVLayerVideoGravity = .resizeAspect
     private weak var mainVideoView: UIView?
     private weak var previewVideoView: UIView?
@@ -80,15 +112,20 @@ final class iOSPlayerService: NSObject, ObservableObject {
     private var pendingSurfaceSafetyWorkItem: DispatchWorkItem?
     private var surfaceRecoveryToken: Int = 0
     private var wasAirPlayRouteActive = false
+    private var pendingAirPlayFallbackURLs: [URL] = []
+    private var pendingAirPlayResumeTime: Double?
+    private var airPlayActivationTask: Task<Void, Never>?
     private var vlcAspectRatioPointer: UnsafeMutablePointer<Int8>?
     private var vlcCropGeometryPointer: UnsafeMutablePointer<Int8>?
+    private var forceSoftwareDecodeForCurrentStream = false
+    private var liveVideoWatchdog = LiveVideoWatchdogState()
 
     private var stateTimer: Timer?
     private static var didInstallLayerWorkaround = false
 
     // MARK: - Public accessors used by current UI code
     var avPlayer: AVPlayer? {
-        nil
+        externalAirPlayPlayer
     }
 
     var mediaPlayerInstance: VLCMediaPlayer {
@@ -109,13 +146,14 @@ final class iOSPlayerService: NSObject, ObservableObject {
         stableDrawableView.layer.masksToBounds = true
         applyVideoGravity(to: stableDrawableView)
         mediaPlayer.drawable = stableDrawableView
+        configureExternalAirPlayPlayer()
         configureAudioSession()
         setupBackgroundObservers()
         startStateTimer()
         updateTrackBindings()
 
-        print("🔧 VLC player service ready")
-        print("🧩 [VLC] library options: \(VLCPlaybackOptions.globalLibraryOptions)")
+        debugLog("🔧 VLC player service ready")
+        debugLog("🧩 [VLC] library options: \(VLCPlaybackOptions.globalLibraryOptions)")
     }
 
     deinit {
@@ -125,6 +163,12 @@ final class iOSPlayerService: NSObject, ObservableObject {
             discoverer.delegate = nil
         }
         vlcDiscoverers.removeAll()
+        externalAirPlayItemStatusObserver?.invalidate()
+        externalAirPlayTimeControlObserver?.invalidate()
+        if let externalAirPlayEndObserver {
+            NotificationCenter.default.removeObserver(externalAirPlayEndObserver)
+        }
+        airPlayActivationTask?.cancel()
         if let vlcAspectRatioPointer {
             free(vlcAspectRatioPointer)
             self.vlcAspectRatioPointer = nil
@@ -159,6 +203,13 @@ final class iOSPlayerService: NSObject, ObservableObject {
 
     @objc
     private func handleDidBecomeActive() {
+        if currentBackend == .avPlayer {
+            if externalAirPlayPlayer.currentItem != nil, externalAirPlayPlayer.rate == 0 {
+                externalAirPlayPlayer.play()
+            }
+            return
+        }
+
         guard currentBackend == .vlc, vlcPlayer.isPlaying else { return }
 
         // VLCKit may keep audio but freeze video after foreground transitions.
@@ -186,17 +237,31 @@ final class iOSPlayerService: NSObject, ObservableObject {
         guard isAirPlayActive != wasAirPlayRouteActive else { return }
         wasAirPlayRouteActive = isAirPlayActive
 
-        guard currentBackend == .vlc, let url = lastLoadedURL else { return }
+        guard let url = lastLoadedURL else { return }
+        let resumeTime = currentMode == .live ? 0 : max(0, time)
 
         if isAirPlayActive {
-            print("📡 [AirPlay] Route active, reloading current stream")
-            playURL(url)
+            if startExternalAirPlayPlayback(url: url, resumeTime: resumeTime) {
+                debugLog("📡 [AirPlay] Route active, switched to AVPlayer external playback")
+                return
+            }
+
+            debugLog("⚠️ [AirPlay] Route active but stream is not eligible for native external playback, keeping VLC")
+            if currentBackend == .vlc {
+                playURL(url)
+            }
             return
         }
 
-        print("📱 [AirPlay] Route inactive, rebinding local video surface")
+        stopExternalAirPlayPlayback()
+        debugLog("📱 [AirPlay] Route inactive, rebinding local video surface")
         attachActiveSurfaceIfPossible(forceRebind: true)
-        if currentMode == .live && !vlcPlayer.isPlaying {
+        playURL(url)
+        if currentMode != .live && resumeTime > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.setTime(resumeTime)
+            }
+        } else if currentMode == .live && !vlcPlayer.isPlaying {
             vlcPlayer.play()
         }
     }
@@ -205,6 +270,9 @@ final class iOSPlayerService: NSObject, ObservableObject {
     func configureBackend(isLive: Bool) {
         currentMode = isLive ? .live : .vod
         currentBackend = .vlc
+        if !isLive {
+            liveVideoWatchdog.clear()
+        }
     }
 
     // MARK: - View Attachment
@@ -225,7 +293,7 @@ final class iOSPlayerService: NSObject, ObservableObject {
         mountStableDrawable(in: view)
 
         if vlcPlayer.drawable as? UIView !== stableDrawableView {
-            print("📺 Attaching stable drawable to VLC [\(surface)]")
+            debugLog("📺 Attaching stable drawable to VLC [\(surface)]")
             vlcPlayer.drawable = stableDrawableView
         }
         return true
@@ -360,7 +428,7 @@ final class iOSPlayerService: NSObject, ObservableObject {
             let needsRetry = !livePlayingWithoutVideoSize && (self.vlcPlayer.videoSize == .zero || !self.vlcPlayer.isPlaying)
             guard needsRetry else { return }
 
-            print("🛠️ [VLC] Surface recovery retry (needsRetry=\(needsRetry), hevc=\(isHEVCStream), highProfile=\(isHighBitrateProfile))")
+            debugLog("🛠️ [VLC] Surface recovery retry (needsRetry=\(needsRetry), hevc=\(isHEVCStream), highProfile=\(isHighBitrateProfile))")
             self.playURL(url)
             if shouldRestoreTime {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -378,15 +446,27 @@ final class iOSPlayerService: NSObject, ObservableObject {
     func load(url: URL, streamName: String? = nil) {
         lastLoadedURL = url
         lastLoadedStreamName = streamName
+        forceSoftwareDecodeForCurrentStream = false
+        resetLiveVideoWatchdog(resetRecoveryCount: true)
         errorMsg = nil
         duration = 0
         time = 0
         bufferProgress = 0
 
+        if isAirPlayRouteCurrentlyActive(), startExternalAirPlayPlayback(url: url, resumeTime: nil) {
+            return
+        }
+
         playURL(url)
     }
 
     func play() {
+        if currentBackend == .avPlayer {
+            externalAirPlayPlayer.play()
+            isPlaying = true
+            return
+        }
+
         if vlcPlayer.media == nil, let url = lastLoadedURL {
             playURL(url)
             return
@@ -395,6 +475,11 @@ final class iOSPlayerService: NSObject, ObservableObject {
     }
 
     func pause() {
+        if currentBackend == .avPlayer {
+            externalAirPlayPlayer.pause()
+            isPlaying = false
+            return
+        }
         vlcPlayer.pause()
     }
 
@@ -406,11 +491,14 @@ final class iOSPlayerService: NSObject, ObservableObject {
             return
         }
 
+        stopExternalAirPlayPlayback()
         vlcPlayer.stop()
         vlcPlayer.drawable = nil
         stableDrawableView.removeFromSuperview()
         mainVideoView = nil
         previewVideoView = nil
+        forceSoftwareDecodeForCurrentStream = false
+        liveVideoWatchdog.clear()
         isPlaying = false
         isBuffering = false
     }
@@ -419,6 +507,11 @@ final class iOSPlayerService: NSObject, ObservableObject {
         guard currentMode != .live else { return }
 
         let safeSeconds = max(0, seconds)
+        if currentBackend == .avPlayer {
+            let target = CMTime(seconds: safeSeconds, preferredTimescale: 600)
+            externalAirPlayPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            return
+        }
         if duration > 0 {
             let progress = Float(min(safeSeconds / duration, 1.0))
             vlcPlayer.position = progress
@@ -429,6 +522,11 @@ final class iOSPlayerService: NSObject, ObservableObject {
 
     func setVolume(_ volume: Int) {
         let safeVolume = max(0, min(100, volume))
+        if currentBackend == .avPlayer {
+            externalAirPlayPlayer.volume = Float(safeVolume) / 100.0
+            externalAirPlayPlayer.isMuted = (safeVolume == 0)
+            return
+        }
         vlcPlayer.audio?.volume = Int32(safeVolume)
         vlcPlayer.audio?.isMuted = (safeVolume == 0)
     }
@@ -436,6 +534,12 @@ final class iOSPlayerService: NSObject, ObservableObject {
     func setPlaybackSpeed(_ speed: Float) {
         let clamped = max(0.5, min(2.0, speed))
         playbackSpeed = clamped
+        if currentBackend == .avPlayer {
+            if externalAirPlayPlayer.timeControlStatus == .playing || externalAirPlayPlayer.rate > 0 {
+                externalAirPlayPlayer.rate = clamped
+            }
+            return
+        }
         vlcPlayer.rate = clamped
     }
 
@@ -552,25 +656,133 @@ final class iOSPlayerService: NSObject, ObservableObject {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         do {
-            if #available(iOS 13.0, *) {
-                try session.setCategory(
-                    .playback,
-                    mode: .default,
-                    policy: .longFormVideo,
-                    options: [.allowAirPlay, .allowBluetoothA2DP]
-                )
-            } else {
-                try session.setCategory(
-                    .playback,
-                    mode: .default,
-                    options: [.allowAirPlay, .allowBluetoothA2DP]
-                )
-            }
+            try session.setCategory(
+                .playback,
+                mode: .moviePlayback,
+                options: []
+            )
             try session.setActive(true, options: [])
         } catch {
-            print("⚠️ Audio session configuration failed: \(error.localizedDescription)")
+            debugLog("⚠️ Audio session configuration failed: \(error.localizedDescription)")
         }
         #endif
+    }
+
+    private func configureExternalAirPlayPlayer() {
+        externalAirPlayPlayer.allowsExternalPlayback = true
+        externalAirPlayPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
+        externalAirPlayPlayer.automaticallyWaitsToMinimizeStalling = true
+        externalAirPlayPlayer.volume = 1.0
+        if #available(iOS 13.0, *) {
+            externalAirPlayPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        }
+        externalAirPlayTimeControlObserver = externalAirPlayPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.currentBackend == .avPlayer else { return }
+                switch player.timeControlStatus {
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isBuffering = true
+                    self.errorMsg = nil
+                    debugLog("📡 [AirPlay] AVPlayer waiting to play at specified rate")
+                case .playing:
+                    self.isPlaying = true
+                    self.isBuffering = false
+                    self.errorMsg = nil
+                    debugLog("📡 [AirPlay] AVPlayer external playback started")
+                case .paused:
+                    self.isPlaying = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func makeExternalAirPlayAsset(for url: URL) -> AVURLAsset {
+        var options: [String: Any] = [
+            "AVURLAssetHTTPHeaderFieldsKey": NetworkManager.shared.defaultIPTVHTTPHeaders()
+        ]
+
+        if currentMode == .live {
+            options[AVURLAssetPreferPreciseDurationAndTimingKey] = false
+        }
+
+        return AVURLAsset(url: url, options: options)
+    }
+
+    private func prepareExternalAirPlayItem(for candidateURL: URL) async -> AVPlayerItem? {
+        let asset = makeExternalAirPlayAsset(for: candidateURL)
+
+        do {
+            let isPlayable = try await loadIsPlayable(for: asset)
+            guard !Task.isCancelled else { return nil }
+            guard isPlayable else {
+                debugLog("⚠️ [AirPlay] Candidate is not playable: \(candidateURL.absoluteString)")
+                return nil
+            }
+
+            debugLog("✅ [AirPlay] Candidate validated: \(candidateURL.absoluteString)")
+            return AVPlayerItem(asset: asset)
+        } catch {
+            guard !Task.isCancelled else { return nil }
+            debugLog("⚠️ [AirPlay] Candidate validation failed: \(candidateURL.absoluteString) error=\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func loadIsPlayable(for asset: AVURLAsset) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            let key = "playable"
+            asset.loadValuesAsynchronously(forKeys: [key]) {
+                var error: NSError?
+                let status = asset.statusOfValue(forKey: key, error: &error)
+
+                switch status {
+                case .loaded:
+                    continuation.resume(returning: asset.isPlayable)
+                case .failed, .cancelled:
+                    continuation.resume(throwing: error ?? NSError(domain: "AirPlayAssetValidation", code: -1, userInfo: [
+                        NSLocalizedDescriptionKey: "Native AirPlay asset validation failed"
+                    ]))
+                default:
+                    continuation.resume(returning: asset.isPlayable)
+                }
+            }
+        }
+    }
+
+    private func activateExternalAirPlayPlayback(
+        originalURL: URL,
+        candidateURLs: [URL],
+        resumeTime: Double?
+    ) async {
+        pendingAirPlayResumeTime = resumeTime
+
+        for (index, candidateURL) in candidateURLs.enumerated() {
+            guard !Task.isCancelled else { return }
+            debugLog("📡 [AirPlay] Validating candidate \(index + 1)/\(candidateURLs.count): \(candidateURL.absoluteString)")
+
+            if let item = await prepareExternalAirPlayItem(for: candidateURL) {
+                guard !Task.isCancelled else { return }
+                pendingAirPlayFallbackURLs = Array(candidateURLs.dropFirst(index + 1))
+                startExternalAirPlayPlaybackItem(
+                    item: item,
+                    candidateURL: candidateURL,
+                    originalURL: originalURL,
+                    resumeTime: resumeTime
+                )
+                return
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        pendingAirPlayFallbackURLs.removeAll()
+        pendingAirPlayResumeTime = nil
+        errorMsg = "AirPlay için uygun yayın bulunamadı"
+        isBuffering = false
+        debugLog("❌ [AirPlay] No validated candidate available, returning to local playback")
+        playURL(originalURL)
     }
 
     // MARK: - Helpers
@@ -592,16 +804,112 @@ final class iOSPlayerService: NSObject, ObservableObject {
         return true
     }
 
+    private func resetLiveVideoWatchdog(resetRecoveryCount: Bool) {
+        guard currentMode == .live else {
+            liveVideoWatchdog.clear()
+            return
+        }
+        liveVideoWatchdog.resetForNewPlayback(resetRecoveryCount: resetRecoveryCount)
+    }
+
+    private func shouldForceSoftwareDecode(for url: URL, normalizedStreamName: String) -> Bool {
+        if forceSoftwareDecodeForCurrentStream {
+            return true
+        }
+
+        let normalizedURL = url.absoluteString.lowercased()
+        let highComplexityHints = ["hevc", "h265", "h.265", "x265", "uhd", "2160", "4k", "50fps", "60fps", "10bit"]
+        if highComplexityHints.contains(where: {
+            normalizedStreamName.contains($0) || normalizedURL.contains($0)
+        }) {
+            return true
+        }
+
+        let liveTransportStream = currentMode == .live && (url.pathExtension.lowercased() == "ts" || normalizedURL.contains("/live/"))
+        let fullHDHints = ["fhd", "1080", "1080p"]
+        if liveTransportStream && fullHDHints.contains(where: {
+            normalizedStreamName.contains($0) || normalizedURL.contains($0)
+        }) {
+            return true
+        }
+
+        return false
+    }
+
+    private func monitorLiveVideoHealth(currentTime: Double, videoSize: CGSize) {
+        guard currentBackend == .vlc, currentMode == .live, let url = lastLoadedURL else { return }
+        guard vlcPlayer.media != nil, vlcPlayer.isPlaying, !isBuffering else { return }
+
+        let now = Date()
+        if liveVideoWatchdog.playbackStartedAt == .distantPast {
+            liveVideoWatchdog.resetForNewPlayback(startedAt: now, resetRecoveryCount: false)
+        }
+
+        if currentTime > liveVideoWatchdog.lastObservedTime + 0.15 {
+            liveVideoWatchdog.lastPlaybackProgressAt = now
+            liveVideoWatchdog.lastObservedTime = currentTime
+        } else {
+            liveVideoWatchdog.lastObservedTime = max(liveVideoWatchdog.lastObservedTime, currentTime)
+        }
+
+        let stats = vlcPlayer.media?.statistics
+        let displayedPictures = Int(stats?.displayedPictures ?? -1)
+        let decodedVideo = Int(stats?.decodedVideo ?? -1)
+        let hasUsableVideoOutput = videoSize != .zero && vlcPlayer.hasVideoOut
+
+        if displayedPictures > liveVideoWatchdog.lastDisplayedPictures {
+            liveVideoWatchdog.lastVideoProgressAt = now
+        } else if liveVideoWatchdog.lastDisplayedPictures < 0, hasUsableVideoOutput, decodedVideo > 0 {
+            liveVideoWatchdog.lastVideoProgressAt = now
+        }
+
+        liveVideoWatchdog.lastDisplayedPictures = max(liveVideoWatchdog.lastDisplayedPictures, displayedPictures)
+        liveVideoWatchdog.lastDecodedVideo = max(liveVideoWatchdog.lastDecodedVideo, decodedVideo)
+
+        let warmupElapsed = now.timeIntervalSince(liveVideoWatchdog.playbackStartedAt)
+        let playbackStillAdvancing = now.timeIntervalSince(liveVideoWatchdog.lastPlaybackProgressAt) < 1.2
+        let videoIsStaleTooLong: Bool
+        if liveVideoWatchdog.lastVideoProgressAt == .distantPast {
+            videoIsStaleTooLong = warmupElapsed > 5.0
+        } else {
+            videoIsStaleTooLong = now.timeIntervalSince(liveVideoWatchdog.lastVideoProgressAt) > 3.0
+        }
+
+        let recoveryCooldownPassed = now.timeIntervalSince(liveVideoWatchdog.lastRecoveryAt) > 6.0
+        let canAttemptRecovery = liveVideoWatchdog.recoveryAttemptCount < 2 && recoveryCooldownPassed
+        guard warmupElapsed > 4.0, playbackStillAdvancing, videoIsStaleTooLong, canAttemptRecovery else { return }
+
+        liveVideoWatchdog.recoveryAttemptCount += 1
+        liveVideoWatchdog.lastRecoveryAt = now
+
+        let switchesToSoftwareDecode = !forceSoftwareDecodeForCurrentStream
+        if switchesToSoftwareDecode {
+            forceSoftwareDecodeForCurrentStream = true
+        }
+
+        debugLog(
+            "🛠️ [VLC] Live stall detected " +
+            "time=\(String(format: "%.2f", currentTime)) " +
+            "displayed=\(displayedPictures) decoded=\(decodedVideo) " +
+            "hasVideoOut=\(hasUsableVideoOutput) " +
+            "recovery=\(switchesToSoftwareDecode ? "software-decode" : "reopen")"
+        )
+
+        liveVideoWatchdog.resetForNewPlayback(startedAt: now, resetRecoveryCount: false)
+        playURL(url)
+    }
+
     private func playURL(_ url: URL) {
         let runOnMain = { [weak self] in
             guard let self else { return }
 
+            self.stopExternalAirPlayPlayback()
+            self.currentBackend = .vlc
             self.installVLCMainThreadLayerWorkaroundIfNeeded()
 
             self.vlcPlayer.stop()
 
             let media = VLCMedia(url: url)
-            var optionStrings = VLCPlaybackOptions.safeMediaOptionStrings(networkCaching: 3000)
             let debugStreamName: String = {
                 let explicitName = self.lastLoadedStreamName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !explicitName.isEmpty { return explicitName }
@@ -611,14 +919,22 @@ final class iOSPlayerService: NSObject, ObservableObject {
             let containsHEVC = normalizedName.contains("hevc")
             let containsUHD = normalizedName.contains("uhd")
             let containsFHD = normalizedName.contains("fhd")
-            let forceSoftwareDecode = containsHEVC
+            let isLiveTransportStream = self.currentMode == .live && (url.pathExtension.lowercased() == "ts" || url.absoluteString.lowercased().contains("/live/"))
+            let baseCaching = self.currentMode == .live ? 2000 : 3000
+            var optionStrings = self.currentMode == .live
+                ? VLCPlaybackOptions.liveMediaOptionStrings(networkCaching: baseCaching)
+                : VLCPlaybackOptions.safeMediaOptionStrings(networkCaching: baseCaching)
+            let forceSoftwareDecode = self.shouldForceSoftwareDecode(for: url, normalizedStreamName: normalizedName)
             if forceSoftwareDecode {
                 optionStrings.append(contentsOf: VLCPlaybackOptions.softwareDecodeOptionStrings())
             }
 
-            let hwMode = forceSoftwareDecode ? "software-forced" : "auto"
-            print("🎬 [VLC] stream=\"\(debugStreamName)\" containsHEVC=\(containsHEVC) containsUHD=\(containsUHD) containsFHD=\(containsFHD) hwDecodeMode=\(hwMode)")
-            print("🧩 [VLC] applying media options: \(optionStrings)")
+            let hwMode: String = {
+                if !forceSoftwareDecode { return "auto" }
+                return self.forceSoftwareDecodeForCurrentStream ? "software-stall-recovery" : "software-profile"
+            }()
+            debugLog("🎬 [VLC] stream=\"\(debugStreamName)\" containsHEVC=\(containsHEVC) containsUHD=\(containsUHD) containsFHD=\(containsFHD) liveTS=\(isLiveTransportStream) hwDecodeMode=\(hwMode)")
+            debugLog("🧩 [VLC] applying media options: \(optionStrings)")
             optionStrings.forEach { media.addOption($0) }
 
             self.vlcPlayer.media = media
@@ -634,6 +950,7 @@ final class iOSPlayerService: NSObject, ObservableObject {
             }
 
             self.isBuffering = true
+            self.resetLiveVideoWatchdog(resetRecoveryCount: false)
             self.updateTrackBindings()
         }
 
@@ -642,6 +959,165 @@ final class iOSPlayerService: NSObject, ObservableObject {
         } else {
             DispatchQueue.main.async {
                 runOnMain()
+            }
+        }
+    }
+
+    private func isAirPlayRouteCurrentlyActive() -> Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
+    private func supportsNativeAirPlayPlayback(for url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
+    private func preferredAirPlayCandidateURLs(for url: URL) -> [URL] {
+        guard supportsNativeAirPlayPlayback(for: url) else { return [] }
+
+        var candidates: [URL] = []
+        func appendCandidate(_ candidate: URL?) {
+            guard let candidate, supportsNativeAirPlayPlayback(for: candidate) else { return }
+            guard !candidates.contains(candidate) else { return }
+            candidates.append(candidate)
+        }
+
+        let lowercasedURL = url.absoluteString.lowercased()
+        if currentMode == .live {
+            if url.pathExtension.lowercased() == "ts" || lowercasedURL.contains("/live/") {
+                appendCandidate(url.deletingPathExtension().appendingPathExtension("m3u8"))
+            }
+            appendCandidate(url)
+            return candidates
+        }
+
+        appendCandidate(url)
+        return candidates
+    }
+
+    private func startExternalAirPlayPlaybackItem(item: AVPlayerItem, candidateURL: URL, originalURL: URL, resumeTime: Double?) {
+        airPlayActivationTask?.cancel()
+        airPlayActivationTask = nil
+        externalAirPlayPlayer.pause()
+        externalAirPlayPlayer.replaceCurrentItem(with: nil)
+
+        observeExternalAirPlayItem(item, candidateURL: candidateURL, originalURL: originalURL)
+        externalAirPlayPlayer.replaceCurrentItem(with: item)
+        externalAirPlayPlayer.allowsExternalPlayback = true
+        externalAirPlayPlayer.usesExternalPlaybackWhileExternalScreenIsActive = true
+        currentBackend = .avPlayer
+        externalAirPlayPlayer.play()
+        if playbackSpeed != 1.0 {
+            externalAirPlayPlayer.rate = playbackSpeed
+        }
+
+        if let resumeTime, currentMode != .live, resumeTime > 0 {
+            let target = CMTime(seconds: resumeTime, preferredTimescale: 600)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self else { return }
+                guard self.currentBackend == .avPlayer else { return }
+                self.externalAirPlayPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+        }
+    }
+
+    @discardableResult
+    private func startExternalAirPlayPlayback(url: URL, resumeTime: Double?) -> Bool {
+        let candidateURLs = preferredAirPlayCandidateURLs(for: url)
+        guard !candidateURLs.isEmpty else {
+            return false
+        }
+
+        airPlayActivationTask?.cancel()
+        vlcPlayer.pause()
+        isBuffering = true
+        errorMsg = nil
+        pendingAirPlayFallbackURLs.removeAll()
+        pendingAirPlayResumeTime = resumeTime
+        airPlayActivationTask = Task { [weak self] in
+            await self?.activateExternalAirPlayPlayback(
+                originalURL: url,
+                candidateURLs: candidateURLs,
+                resumeTime: resumeTime
+            )
+        }
+
+        return true
+    }
+
+    private func stopExternalAirPlayPlayback() {
+        airPlayActivationTask?.cancel()
+        airPlayActivationTask = nil
+        guard currentBackend == .avPlayer || externalAirPlayPlayer.currentItem != nil else { return }
+        externalAirPlayItemStatusObserver?.invalidate()
+        externalAirPlayItemStatusObserver = nil
+        if let externalAirPlayEndObserver {
+            NotificationCenter.default.removeObserver(externalAirPlayEndObserver)
+            self.externalAirPlayEndObserver = nil
+        }
+        pendingAirPlayFallbackURLs.removeAll()
+        pendingAirPlayResumeTime = nil
+        externalAirPlayPlayer.pause()
+        externalAirPlayPlayer.replaceCurrentItem(with: nil)
+        if currentBackend == .avPlayer {
+            currentBackend = .vlc
+        }
+    }
+
+    private func observeExternalAirPlayItem(_ item: AVPlayerItem, candidateURL: URL, originalURL: URL) {
+        externalAirPlayItemStatusObserver?.invalidate()
+        if let externalAirPlayEndObserver {
+            NotificationCenter.default.removeObserver(externalAirPlayEndObserver)
+        }
+
+        externalAirPlayItemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch observedItem.status {
+                case .readyToPlay:
+                    self.errorMsg = nil
+                    self.isBuffering = false
+                    debugLog("📡 [AirPlay] AVPlayer item ready: \(candidateURL.absoluteString)")
+                case .failed:
+                    let message = observedItem.error?.localizedDescription ?? "AirPlay playback failed"
+                    self.errorMsg = message
+                    self.isBuffering = false
+                    debugLog("❌ [AirPlay] AVPlayer item failed: \(message)")
+                    if self.isAirPlayRouteCurrentlyActive() {
+                        let remainingCandidates = self.pendingAirPlayFallbackURLs
+                        if !remainingCandidates.isEmpty {
+                            debugLog("↪️ [AirPlay] Revalidating remaining candidates")
+                            self.isBuffering = true
+                            self.airPlayActivationTask?.cancel()
+                            self.airPlayActivationTask = Task { [weak self] in
+                                await self?.activateExternalAirPlayPlayback(
+                                    originalURL: originalURL,
+                                    candidateURLs: remainingCandidates,
+                                    resumeTime: self?.pendingAirPlayResumeTime
+                                )
+                            }
+                            return
+                        }
+                        self.playURL(originalURL)
+                    }
+                case .unknown:
+                    debugLog("📡 [AirPlay] AVPlayer item status unknown")
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        externalAirPlayEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.currentBackend == .avPlayer else { return }
+                self.isPlaying = false
+                self.isBuffering = false
             }
         }
     }
@@ -705,7 +1181,7 @@ final class iOSPlayerService: NSObject, ObservableObject {
         let imp = imp_implementationWithBlock(block)
         method_setImplementation(method, imp)
         Self.didInstallLayerWorkaround = true
-        print("🛠️ Applied VLCOpenGLES2VideoView main-thread action workaround")
+        debugLog("🛠️ Applied VLCOpenGLES2VideoView main-thread action workaround")
     }
 
     private func applyVideoGravity(to view: UIView) {
@@ -740,12 +1216,6 @@ final class iOSPlayerService: NSObject, ObservableObject {
             setVLCCropGeometry(nil)
         }
         vlcPlayer.scaleFactor = 0
-
-        #if DEBUG
-        let crop = vlcCropGeometryPointer != nil ? ratio : "default"
-        let aspect = vlcAspectRatioPointer != nil ? ratio : "default"
-        print("📐 [VLC] gravity=\(preferredVideoGravity.rawValue) aspect=\(aspect) crop=\(crop)")
-        #endif
     }
 
     private func setVLCAspectRatio(_ ratio: String?) {
@@ -814,7 +1284,7 @@ final class iOSPlayerService: NSObject, ObservableObject {
 
         mappedAudioTrackIDs = audioIDs
         if audioNames.count == audioIDs.count {
-            audioTracks = audioNames
+            audioTracks = audioNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         } else {
             audioTracks = audioIDs.map { "Ses \($0)" }
         }
@@ -822,18 +1292,29 @@ final class iOSPlayerService: NSObject, ObservableObject {
         let subtitleNames = vlcPlayer.videoSubTitlesNames as? [String] ?? []
         let subtitleIDs = (vlcPlayer.videoSubTitlesIndexes as? [NSNumber])?.map { $0.int32Value } ?? []
 
-        mappedSubtitleTrackIDs = subtitleIDs
-        if subtitleNames.count == subtitleIDs.count {
-            subtitleTracks = subtitleNames
-        } else {
-            subtitleTracks = subtitleIDs.map { "Altyazı \($0)" }
+        let subtitlePairs: [(id: Int32, name: String)] = subtitleIDs.enumerated().compactMap { offset, subtitleID in
+            guard subtitleID >= 0 else { return nil }
+
+            let rawName: String
+            if offset < subtitleNames.count {
+                rawName = subtitleNames[offset]
+            } else {
+                rawName = "Altyazı \(subtitleID)"
+            }
+
+            let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (subtitleID, trimmedName.isEmpty ? "Altyazı \(subtitleID)" : trimmedName)
         }
+        mappedSubtitleTrackIDs = subtitlePairs.map(\.id)
+        subtitleTracks = subtitlePairs.map(\.name)
 
         let currentAudioTrackID = Int32(vlcPlayer.currentAudioTrackIndex)
         currentAudioIndex = mappedAudioTrackIDs.firstIndex(of: currentAudioTrackID) ?? -1
 
         let currentSubtitleTrackID = Int32(vlcPlayer.currentVideoSubTitleIndex)
-        currentSubtitleIndex = mappedSubtitleTrackIDs.firstIndex(of: currentSubtitleTrackID) ?? -1
+        currentSubtitleIndex = currentSubtitleTrackID < 0
+            ? -1
+            : (mappedSubtitleTrackIDs.firstIndex(of: currentSubtitleTrackID) ?? -1)
     }
 
     private func rendererIdentifier(for item: VLCRendererItem) -> String {
@@ -909,6 +1390,43 @@ final class iOSPlayerService: NSObject, ObservableObject {
     }
 
     private func updateState() {
+        if currentBackend == .avPlayer {
+            let currentSeconds = externalAirPlayPlayer.currentTime().seconds
+            if currentSeconds.isFinite, !currentSeconds.isNaN, currentSeconds >= 0 {
+                time = currentSeconds
+            }
+
+            let itemDuration = externalAirPlayPlayer.currentItem?.duration.seconds ?? 0
+            if itemDuration.isFinite, !itemDuration.isNaN, itemDuration >= 0 {
+                duration = itemDuration
+            } else {
+                duration = 0
+            }
+
+            if let presentationSize = externalAirPlayPlayer.currentItem?.presentationSize,
+               presentationSize.width > 0,
+               presentationSize.height > 0 {
+                videoResolution = "\(Int(presentationSize.width))x\(Int(presentationSize.height))"
+            } else {
+                videoResolution = ""
+            }
+
+            let timeControlStatus = externalAirPlayPlayer.timeControlStatus
+            isPlaying = timeControlStatus == .playing || externalAirPlayPlayer.rate > 0
+            isBuffering = timeControlStatus == .waitingToPlayAtSpecifiedRate
+            playbackSpeed = externalAirPlayPlayer.rate > 0 ? externalAirPlayPlayer.rate : playbackSpeed
+            bufferProgress = duration > 0 ? Float(max(0, min(1, time / duration))) : 0
+            audioTracks = []
+            subtitleTracks = []
+            currentAudioIndex = -1
+            currentSubtitleIndex = -1
+
+            if let itemError = externalAirPlayPlayer.currentItem?.error {
+                errorMsg = itemError.localizedDescription
+            }
+            return
+        }
+
         let size = vlcPlayer.videoSize
         if size != .zero {
             videoResolution = "\(Int(size.width))x\(Int(size.height))"
@@ -939,6 +1457,7 @@ final class iOSPlayerService: NSObject, ObservableObject {
 
         bufferProgress = duration > 0 ? Float(max(0, min(1, time / duration))) : 0
 
+        monitorLiveVideoHealth(currentTime: time, videoSize: size)
         updateTrackBindings()
     }
 }

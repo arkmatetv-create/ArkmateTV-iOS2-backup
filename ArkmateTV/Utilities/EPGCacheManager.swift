@@ -45,8 +45,8 @@ class EPGCacheManager: ObservableObject {
                 let epgList = try await NetworkManager.shared.fetchEPG(credentials: credentials, streamId: streamId)
                 
                 if epgList.isEmpty {
-                    print("⚠️ [EPG] Stream \(streamId): No EPG data from server")
                     self.cache[streamId] = (nil, nil)
+                    self.cacheFullList[streamId] = []
                     self.loadingIds.remove(streamId)
                     return
                 }
@@ -58,10 +58,10 @@ class EPGCacheManager: ObservableObject {
                 self.cache[streamId] = (current, next)
                 self.cacheFullList[streamId] = epgList
                 self.loadingIds.remove(streamId)
-                print("📺 [EPG] Loaded for stream \(streamId): \(current?.title ?? "N/A")")
             } catch {
-                print("❌ [EPG] Error loading for stream \(streamId): \(error)")
+                debugLog("❌ [EPG] Error loading for stream \(streamId): \(error)")
                 self.cache[streamId] = (nil, nil)
+                self.cacheFullList[streamId] = []
                 self.loadingIds.remove(streamId)
             }
         }
